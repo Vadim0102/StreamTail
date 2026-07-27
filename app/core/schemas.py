@@ -1,6 +1,7 @@
 # app/core/schemas.py
 from dataclasses import dataclass, field, asdict
 from typing import List, Optional
+from app.utils.text_utils import clean_redirect_links
 
 @dataclass
 class ChatAuthor:
@@ -22,6 +23,10 @@ class ChatMessage:
     author: ChatAuthor
     text: str
     timestamp: int           # UNIX-время в миллисекундах
+
+    def __post_init__(self):
+        if self.text:
+            self.text = clean_redirect_links(self.text)
 
     def to_dict(self) -> dict:
         return {

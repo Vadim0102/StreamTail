@@ -68,7 +68,7 @@ ws.onmessage = function(event) {
             ${platformLabel}
             ${badgesHtml}
             <span class="author-name" style="color: ${msg.platform === 'twitch' ? '#cba6f7' : '#89b4fa'}">${msg.author ? msg.author.name : 'Аноним'}</span>:
-            <span class="text-content">${escapeHTML(msg.text)}</span>
+            <span class="text-content">${formatMessageText(msg.text)}</span>
         </div>
     `;
 
@@ -87,6 +87,20 @@ ws.onmessage = function(event) {
         }
     }, 30000);
 };
+
+function formatMessageText(str) {
+    const escaped = escapeHTML(str);
+    const urlRegex = /(https?:\/\/[^\s<]+)/g;
+    return escaped.replace(urlRegex, function(url) {
+        let cleanUrl = url;
+        let trailing = "";
+        while (cleanUrl && /[.,;)]$/.test(cleanUrl)) {
+            trailing = cleanUrl.slice(-1) + trailing;
+            cleanUrl = cleanUrl.slice(0, -1);
+        }
+        return `<a href="${cleanUrl}" target="_blank" rel="noopener noreferrer">${cleanUrl}</a>${trailing}`;
+    });
+}
 
 function escapeHTML(str) {
     return str.replace(/[&<>'"]/g,

@@ -54,6 +54,12 @@ body {
     word-wrap: break-word;
 }
 
+.text-content a {
+    color: #89b4fa;
+    text-decoration: underline;
+    word-break: break-all;
+}
+
 @keyframes slideIn {
     from { transform: translateX(-30px); opacity: 0; }
     to { transform: translateX(0); opacity: 1; }

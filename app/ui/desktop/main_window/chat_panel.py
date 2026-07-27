@@ -3,8 +3,11 @@ from tkinter import ttk, messagebox
 from datetime import datetime
 import asyncio
 import time
+import re
+import webbrowser
 
 from app.utils.logger import logger
+from app.utils.text_utils import clean_redirect_links
 
 
 class ChatPanelMixin:
@@ -43,6 +46,7 @@ class ChatPanelMixin:
         self.chat_text.tag_configure("goodgame_name", foreground="#f2b58c", font=("Segoe UI", 10, "bold"))
         self.chat_text.tag_configure("other_name", foreground="#89b4fa", font=("Segoe UI", 10, "bold"))
         self.chat_text.tag_configure("msg_text", foreground="#cdd6f4")
+        self.chat_text.tag_configure("link", foreground="#89b4fa", underline=True)
         self.chat_text.tag_configure("platform_tag", foreground="#f9e2af", font=("Segoe UI", 9, "bold"))
         self.chat_text.tag_configure("system", foreground="#fab387", font=("Segoe UI", 9, "italic"))
 
@@ -147,7 +151,7 @@ class ChatPanelMixin:
         platform = data.get("platform", "sys").lower()
         author_name = data.get("author", {}).get("name", "User")
         author_id = data.get("author", {}).get("id", "")
-        text = data.get("text", "")
+        text = clean_redirect_links(data.get("text", ""))
         msg_id = data.get("id", "")
 
         raw_ts = data.get("timestamp")
@@ -194,9 +198,6 @@ class ChatPanelMixin:
             old_msg = self.visible_messages.pop(0)
             self.chat_text.config(state=tk.NORMAL)
             self.chat_text.delete("1.0", "2.0")
-            # Удаляем определение тега старого сообщения, иначе список тегов Text-виджета
-            # растёт бесконечно (tag_names() никогда не уменьшается сам по себе), и каждая
-            # последующая проверка/операция над тегами начинает тормозить весь интерфейс.
             old_tag = old_msg.get("tag")
             if old_tag:
                 try:
@@ -232,7 +233,7 @@ class ChatPanelMixin:
         self.chat_text.delete("1.0", tk.END)
 
         for tag in list(self.chat_text.tag_names()):
-            if tag.startswith("meta|"):
+            if tag.startswith("meta|") or tag.startswith("url_"):
                 self.chat_text.tag_delete(tag)
 
         self.chat_text.config(state=tk.DISABLED)
@@ -247,7 +248,6 @@ class ChatPanelMixin:
                 msg["timestamp"]
             )
 
-        # Автоскролл в самый низ после перерисовки всей истории
         self.chat_text.see(tk.END)
 
     def _append_chat_message_gui(self, platform, author, text, msg_id, author_id, timestamp):
@@ -282,7 +282,41 @@ class ChatPanelMixin:
             name_tag = "goodgame_name"
 
         self.chat_text.insert(tk.END, f"{author}: ", name_tag)
-        self.chat_text.insert(tk.END, f"{text}\n", "msg_text")
+
+        # Выделение кликабельных ссылок в тексте сообщения
+        url_pattern = re.compile(r'https?://[^\s<>"]+', re.IGNORECASE)
+        last_pos = 0
+
+        from app.utils import theme_manager
+        colors = theme_manager.get_theme_colors()
+
+        for match in url_pattern.finditer(text):
+            start, end = match.span()
+            if start > last_pos:
+                self.chat_text.insert(tk.END, text[last_pos:start], "msg_text")
+
+            raw_url = match.group(0)
+            url = raw_url
+            trailing_punct = ""
+            while url and url[-1] in ".,;)]!?":
+                trailing_punct = url[-1] + trailing_punct
+                url = url[:-1]
+
+            url_tag = f"url_{id(match)}_{int(time.time() * 1000)}"
+            self.chat_text.tag_configure(url_tag, foreground=colors.get("text_blue", "#89b4fa"), underline=True)
+            self.chat_text.tag_bind(url_tag, "<Button-1>", lambda e, u=url: webbrowser.open(u))
+            self.chat_text.tag_bind(url_tag, "<Enter>", lambda e: self.chat_text.config(cursor="hand2"))
+            self.chat_text.tag_bind(url_tag, "<Leave>", lambda e: self.chat_text.config(cursor=""))
+
+            self.chat_text.insert(tk.END, url, ("msg_text", "link", url_tag))
+            if trailing_punct:
+                self.chat_text.insert(tk.END, trailing_punct, "msg_text")
+
+            last_pos = end
+
+        if last_pos < len(text):
+            self.chat_text.insert(tk.END, text[last_pos:], "msg_text")
+        self.chat_text.insert(tk.END, "\n", "msg_text")
 
         end_index = self.chat_text.index("end-1c")
 
@@ -293,7 +327,6 @@ class ChatPanelMixin:
 
         self.chat_text.tag_add(meta_tag, start_index, end_index)
 
-        # Автоматическая прокрутка текстового поля вниз к последнему сообщению
         self.chat_text.see(tk.END)
         self.chat_text.config(state=tk.DISABLED)
 
@@ -386,10 +419,16 @@ class ChatPanelMixin:
         tags = self.chat_text.tag_names(click_index)
 
         meta_tag = None
+        clicked_url = None
+
         for tag in tags:
             if tag.startswith("meta|"):
                 meta_tag = tag
-                break
+            elif tag.startswith("url_"):
+                # Нажатие правее/левее поверх ссылки
+                ranges = self.chat_text.tag_ranges(tag)
+                if ranges:
+                    clicked_url = self.chat_text.get(ranges[0], ranges[1]).strip()
 
         if not meta_tag:
             return
@@ -420,6 +459,18 @@ class ChatPanelMixin:
                 text_content = whole_line.strip()
 
         menu = tk.Menu(self.root, tearoff=0)
+
+        # Контекстные действия для клика по ссылке
+        if clicked_url:
+            menu.add_command(
+                label=f"🔗 Открыть ссылку ({clicked_url[:30]}...)",
+                command=lambda u=clicked_url: webbrowser.open(u)
+            )
+            menu.add_command(
+                label="📋 Копировать ссылку",
+                command=lambda u=clicked_url: self.root.clipboard_clear() or self.root.clipboard_append(u)
+            )
+            menu.add_separator()
 
         is_self = author_name.lower() in ("вы", "broadcaster")
         for p_name, plugin in self.app_core.plugin_manager.all().items():
