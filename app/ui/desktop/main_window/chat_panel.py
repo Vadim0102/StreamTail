@@ -179,7 +179,8 @@ class ChatPanelMixin:
             "text": text,
             "msg_id": msg_id,
             "author_id": author_id,
-            "timestamp": timestamp
+            "timestamp": timestamp,
+            "tag": None,
         }
 
         is_out_of_order = False
@@ -187,12 +188,21 @@ class ChatPanelMixin:
             is_out_of_order = True
 
         self.visible_messages.append(msg_obj)
-        self._append_chat_message_gui(platform, author, text, msg_id, author_id, timestamp)
+        msg_obj["tag"] = self._append_chat_message_gui(platform, author, text, msg_id, author_id, timestamp)
 
         if len(self.visible_messages) > self.max_display_messages:
-            self.visible_messages.pop(0)
+            old_msg = self.visible_messages.pop(0)
             self.chat_text.config(state=tk.NORMAL)
             self.chat_text.delete("1.0", "2.0")
+            # Удаляем определение тега старого сообщения, иначе список тегов Text-виджета
+            # растёт бесконечно (tag_names() никогда не уменьшается сам по себе), и каждая
+            # последующая проверка/операция над тегами начинает тормозить весь интерфейс.
+            old_tag = old_msg.get("tag")
+            if old_tag:
+                try:
+                    self.chat_text.tag_delete(old_tag)
+                except Exception:
+                    pass
             self.chat_text.config(state=tk.DISABLED)
 
         if is_out_of_order:
@@ -228,7 +238,7 @@ class ChatPanelMixin:
         self.chat_text.config(state=tk.DISABLED)
 
         for msg in self.visible_messages:
-            self._append_chat_message_gui(
+            msg["tag"] = self._append_chat_message_gui(
                 msg["platform"],
                 msg["author"],
                 msg["text"],
@@ -245,12 +255,6 @@ class ChatPanelMixin:
 
         if author.startswith("@"):
             author = author[1:]
-
-        if msg_id:
-            target_prefix = f"meta|{platform}|{msg_id}|"
-            for tag in self.chat_text.tag_names():
-                if tag.startswith(target_prefix):
-                    return
 
         self.chat_text.config(state=tk.NORMAL)
 
@@ -293,6 +297,8 @@ class ChatPanelMixin:
         self.chat_text.see(tk.END)
         self.chat_text.config(state=tk.DISABLED)
 
+        return meta_tag
+
     def _on_chat_message_id_updated(self, data: dict):
         if not hasattr(self, "chat_text") or not self.chat_text.winfo_exists():
             return
@@ -309,9 +315,11 @@ class ChatPanelMixin:
                                           int(time.time() * 1000))
 
     def _update_message_id_gui(self, platform, old_id, new_id):
+        target_msg = None
         for msg in self.visible_messages:
             if msg["platform"] == platform and msg["msg_id"] == old_id:
                 msg["msg_id"] = new_id
+                target_msg = msg
                 break
 
         self.chat_text.config(state=tk.NORMAL)
@@ -334,6 +342,8 @@ class ChatPanelMixin:
                     start, end = ranges[0], ranges[1]
                     self.chat_text.tag_delete(tag)
                     self.chat_text.tag_add(new_tag, start, end)
+                    if target_msg is not None:
+                        target_msg["tag"] = new_tag
                 break
         self.chat_text.config(state=tk.DISABLED)
 

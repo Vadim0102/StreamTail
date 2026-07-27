@@ -1,3 +1,4 @@
+import asyncio
 from app.plugins.base import BasePlugin
 from app.auth.token_store import get_token, is_token_valid
 from app.utils.logger import logger
@@ -16,6 +17,7 @@ class YouTubePlugin(BasePlugin):
         self._last_real_id = None  # ID последнего отправленного сообщения
         self._sent_messages_cache = []  # История отправленных строк для дедупликации
         self._chat_history_cache = {}  # Временная история чата (ID -> Данные сообщения)
+        self._token_refresh_lock = asyncio.Lock()
 
     @property
     def token_data(self):
@@ -33,16 +35,20 @@ class YouTubePlugin(BasePlugin):
         if is_token_valid("youtube"):
             return True
 
-        tdata = self.token_data
-        r_token = tdata.get("refresh_token")
-        c_id = tdata.get("client_id")
-        c_sec = tdata.get("client_secret")
+        async with self._token_refresh_lock:
+            if is_token_valid("youtube"):
+                return True
 
-        if r_token and c_id and c_sec:
-            from app.auth import youtube_auth
-            logger.info("YouTube: токен истек. Выполняем автоматический refresh...")
-            return await youtube_auth.refresh(c_id, c_sec, r_token)
-        return False
+            tdata = self.token_data
+            r_token = tdata.get("refresh_token")
+            c_id = tdata.get("client_id")
+            c_sec = tdata.get("client_secret")
+
+            if r_token and c_id and c_sec:
+                from app.auth import youtube_auth
+                logger.info("YouTube: токен истек. Выполняем автоматический refresh...")
+                return await youtube_auth.refresh(c_id, c_sec, r_token)
+            return False
 
     async def _force_token_refresh(self) -> bool:
         """Принудительно запрашивает новый Access Token, игнорируя локальные проверки времени."""

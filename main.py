@@ -19,6 +19,10 @@ def main():
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
+    asyncio.get_event_loop().set_debug(True)
+    import logging
+    logging.getLogger("asyncio").setLevel(logging.DEBUG)
+
     app = StreamTailApp()
 
     # Планируем фоновую задачу загрузки плагинов

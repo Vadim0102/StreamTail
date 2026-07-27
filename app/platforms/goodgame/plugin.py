@@ -1,4 +1,5 @@
 import time
+import asyncio
 import httpx
 from app.plugins.base import BasePlugin
 from app.auth.token_store import get_token, is_token_valid
@@ -12,6 +13,9 @@ class GoodGamePlugin(BasePlugin):
         self._last_real_id = None
         self._cached_user_login = None
         self._sent_messages_cache = []
+        # Не даёт нескольким параллельным вызовам (чат-сокет, планировщик, EventSub и т.д.)
+        # одновременно запускать свой собственный refresh одного и того же токена.
+        self._token_refresh_lock = asyncio.Lock()
 
         from app.platforms.goodgame.chat import GoodGameChatClient
         self.chat_client = GoodGameChatClient(self)
@@ -45,16 +49,22 @@ class GoodGamePlugin(BasePlugin):
         if is_token_valid("goodgame"):
             return True
 
-        tdata = self.token_data
-        r_token = tdata.get("refresh_token")
-        c_id = tdata.get("client_id")
-        c_sec = tdata.get("client_secret")
+        async with self._token_refresh_lock:
+            # Пока мы ждали лок, токен мог уже обновить другой параллельный вызов —
+            # повторная проверка не даёт сделать лишний запрос к серверу авторизации.
+            if is_token_valid("goodgame"):
+                return True
 
-        if r_token and c_id and c_sec:
-            from app.auth import goodgame_auth
-            logger.info("GoodGame: токен истек. Выполняем автоматический refresh...")
-            return await goodgame_auth.refresh(c_id, c_sec, r_token)
-        return False
+            tdata = self.token_data
+            r_token = tdata.get("refresh_token")
+            c_id = tdata.get("client_id")
+            c_sec = tdata.get("client_secret")
+
+            if r_token and c_id and c_sec:
+                from app.auth import goodgame_auth
+                logger.info("GoodGame: токен истек. Выполняем автоматический refresh...")
+                return await goodgame_auth.refresh(c_id, c_sec, r_token)
+            return False
 
     async def _get_stream_id(self, client: httpx.AsyncClient) -> str:
         if self.token:

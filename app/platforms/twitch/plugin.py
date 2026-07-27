@@ -1,3 +1,4 @@
+import asyncio
 from app.plugins.base import BasePlugin
 from app.auth.token_store import get_token, is_token_valid
 from app.utils.logger import logger
@@ -16,6 +17,9 @@ class TwitchPlugin(BasePlugin):
         self.api_client = TwitchHelixClient(self)
         self.chat_client = TwitchIRCClient(self)
         self.eventsub_client = TwitchEventSubClient(self)  # Инициализация Real-time WebSockets клиента
+        # IRC-сокет, EventSub-сокет и планировщик статуса дергают _ensure_token_valid
+        # параллельно — без лока каждый из них независимо шлёт свой refresh-запрос.
+        self._token_refresh_lock = asyncio.Lock()
 
     @property
     def token_data(self):
@@ -33,16 +37,20 @@ class TwitchPlugin(BasePlugin):
         if is_token_valid("twitch"):
             return True
 
-        tdata = self.token_data
-        r_token = tdata.get("refresh_token")
-        c_id = tdata.get("client_id") or self.client_id
-        c_sec = tdata.get("client_secret")
+        async with self._token_refresh_lock:
+            if is_token_valid("twitch"):
+                return True
 
-        if r_token and c_id and c_sec:
-            from app.auth import twitch_auth
-            logger.info("Twitch: токен истек. Выполняем автоматическое обновление...")
-            return await twitch_auth.refresh(c_id, c_sec, r_token)
-        return False
+            tdata = self.token_data
+            r_token = tdata.get("refresh_token")
+            c_id = tdata.get("client_id") or self.client_id
+            c_sec = tdata.get("client_secret")
+
+            if r_token and c_id and c_sec:
+                from app.auth import twitch_auth
+                logger.info("Twitch: токен истек. Выполняем автоматическое обновление...")
+                return await twitch_auth.refresh(c_id, c_sec, r_token)
+            return False
 
     async def _fetch_user_login(self) -> str:
         cached_login = self.token_data.get("broadcaster_login")
