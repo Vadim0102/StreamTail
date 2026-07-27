@@ -14,7 +14,7 @@ class OBSDockWindow(tk.Toplevel):
         self.app_core = app_core
         self.gui = gui
         self.title("Live Monitor")
-        self.geometry("260x340")
+        self.geometry("260x260")
         self.attributes("-topmost", True)
         self.resizable(True, True)
 

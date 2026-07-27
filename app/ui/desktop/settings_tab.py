@@ -3,8 +3,12 @@ from tkinter import ttk, messagebox
 import webbrowser
 import re
 import sys
+import asyncio
+import time
 from PIL import Image
 
+from app.auth import twitch_auth, youtube_auth, vk_auth, goodgame_auth, kick_auth
+from app.auth.token_store import is_token_valid
 from app.utils import db, theme_manager
 from app.utils.config import save_config
 from app.utils.paths import get_asset_path
@@ -73,7 +77,6 @@ class InstructionsWindow(tk.Toplevel):
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         self.text_widget.pack(fill=tk.BOTH, expand=True)
 
-        # Конфигурация стиля гиперссылок
         self.text_widget.tag_configure(
             "hyperlink",
             foreground=self.colors.get("text_blue", "#89b4fa"),
@@ -99,11 +102,9 @@ class InstructionsWindow(tk.Toplevel):
         return "Ошибка: Файл инструкций 'assets/instructions.txt' не найден."
 
     def _insert_content_with_links(self, content: str):
-        """Вставляет текст с автоматической подсветкой и привязкой кликабельных URL-ссылок."""
         self.text_widget.config(state=tk.NORMAL)
         self.text_widget.delete("1.0", tk.END)
 
-        # Регулярное выражение для поиска всех видов HTTP / HTTPS ссылок
         url_pattern = re.compile(r'(https?://[^\s\)\>\]]+)')
 
         last_idx = 0
@@ -117,7 +118,6 @@ class InstructionsWindow(tk.Toplevel):
             tag_name = f"link_{start}"
             self.text_widget.insert(tk.END, url, ("hyperlink", tag_name))
 
-            # Привязка событий нажатия и наведения курсора мыши
             self.text_widget.tag_bind(tag_name, "<Button-1>", lambda e, u=url: webbrowser.open(u))
             self.text_widget.tag_bind(tag_name, "<Enter>", lambda e: self.text_widget.config(cursor="hand2"))
             self.text_widget.tag_bind(tag_name, "<Leave>", lambda e: self.text_widget.config(cursor=""))
@@ -132,56 +132,94 @@ class InstructionsWindow(tk.Toplevel):
 
 class SettingsTab(ttk.Frame):
     def __init__(self, parent, app_core, *args, **kwargs):
-        super().__init__(parent, padding=15, *args, **kwargs)
+        super().__init__(parent, padding=10, *args, **kwargs)
         self.app_core = app_core
         self.instructions_win = None
+        self.auth_status_labels = {}
+        self.sub_canvases = []
+        self.platform_entries = {}
+        self.auth_vars = {}
         self._build_ui()
+        self.update_auth_statuses()
+
+    def _create_scrollable_subtab(self, parent_notebook, tab_title):
+        tab_frame = ttk.Frame(parent_notebook, padding=10)
+        parent_notebook.add(tab_frame, text=tab_title)
+
+        colors = theme_manager.get_theme_colors()
+
+        canvas = tk.Canvas(tab_frame, borderwidth=0, highlightthickness=0, bg=colors["bg"])
+        scrollbar = ttk.Scrollbar(tab_frame, orient="vertical", command=canvas.yview)
+        scrollable_content = ttk.Frame(canvas, padding=10)
+
+        scrollable_content.bind(
+            "<Configure>",
+            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
+        )
+
+        canvas_window = canvas.create_window((0, 0), window=scrollable_content, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+
+        canvas.bind(
+            "<Configure>",
+            lambda e: canvas.itemconfig(canvas_window, width=e.width)
+        )
+
+        scrollbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+
+        self.sub_canvases.append(canvas)
+        self._bind_mouse_wheel(tab_frame, canvas)
+        return scrollable_content, canvas
+
+    def apply_theme_to_widgets(self):
+        """Динамически обновляет цвета холстов и внутренних текстовых полей при смене темы."""
+        colors = theme_manager.get_theme_colors()
+        for canvas in self.sub_canvases:
+            if canvas.winfo_exists():
+                canvas.configure(bg=colors["bg"])
+
+        for auth_dict in self.auth_vars.values():
+            for widget in auth_dict.values():
+                if isinstance(widget, tk.Text) and widget.winfo_exists():
+                    widget.configure(
+                        background=colors["field_bg"],
+                        foreground=colors["fg"],
+                        selectbackground=colors["select_bg"]
+                    )
 
     def _build_ui(self):
         bottom_bar = ttk.Frame(self, padding=(0, 10, 0, 0))
         bottom_bar.pack(side="bottom", fill="x")
 
-        self.btn_save = ttk.Button(bottom_bar, text="💾 Сохранить настройки", command=self.save_settings)
+        self.btn_save = ttk.Button(bottom_bar, text="💾 Сохранить все настройки", command=self.save_settings)
         self.btn_save.pack(fill="x")
 
-        self.canvas = tk.Canvas(self, borderwidth=0, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
-        self.scrollable_frame = ttk.Frame(self.canvas, padding=10)
+        self.sub_notebook = ttk.Notebook(self)
+        self.sub_notebook.pack(fill="both", expand=True)
 
-        self.scrollable_frame.bind(
-            "<Configure>",
-            lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all"))
-        )
+        # 1. Подкатегория: Основные
+        self.sub_main, self.canvas_main = self._create_scrollable_subtab(self.sub_notebook, " ⚙️ Основные ")
+        self._build_main_settings(self.sub_main)
 
-        self.canvas_window = self.canvas.create_window((0, 0), window=self.scrollable_frame, anchor="nw")
-        self.canvas.configure(yscrollcommand=scrollbar.set)
+        # 2. Подкатегория: Авторизация (Все токены, ключи и OAuth2 здесь)
+        self.sub_auth, self.canvas_auth = self._create_scrollable_subtab(self.sub_notebook, " 🔑 Авторизация ")
+        self._build_auth_settings(self.sub_auth)
 
-        self.canvas.bind(
-            "<Configure>",
-            lambda e: self.canvas.itemconfig(self.canvas_window, width=e.width)
-        )
+        # 3. Подкатегория: Платформы (Только имена стримера и переключатели активности)
+        self.sub_platforms, self.canvas_platforms = self._create_scrollable_subtab(self.sub_notebook, " 🌐 Платформы ")
+        self._build_platforms_settings(self.sub_platforms)
 
-        scrollbar.pack(side="right", fill="y")
-        self.canvas.pack(side="left", fill="both", expand=True)
+        # 4. Подкатегория: Чат
+        self.sub_chat, self.canvas_chat = self._create_scrollable_subtab(self.sub_notebook, " 💬 Чат ")
+        self._build_chat_settings(self.sub_chat)
 
-        # Верхняя панель заголовка с кнопкой вызова отдельного окна инструкции
-        top_header_frame = ttk.Frame(self.scrollable_frame)
-        top_header_frame.pack(fill="x", pady=(0, 15))
+        # 5. Подкатегория: Интеграции
+        self.sub_integrations, self.canvas_integrations = self._create_scrollable_subtab(self.sub_notebook, " 🔌 Интеграции ")
+        self._build_integrations_settings(self.sub_integrations)
 
-        ttk.Label(
-            top_header_frame,
-            text="⚙️ Настройки StreamTail",
-            font=("Segoe UI", 16, "bold")
-        ).pack(side="left")
-
-        self.btn_instructions = ttk.Button(
-            top_header_frame,
-            text="❓ Инструкция по авторизации",
-            command=self.open_instructions_window
-        )
-        self.btn_instructions.pack(side="right")
-
-        app_frame = ttk.LabelFrame(self.scrollable_frame, text=" Основные настройки ", padding=10)
+    def _build_main_settings(self, parent):
+        app_frame = ttk.LabelFrame(parent, text=" Параметры приложения ", padding=15)
         app_frame.pack(fill="x", pady=5)
 
         self.hide_to_tray_var = tk.BooleanVar(value=db.get_setting("hide_to_tray", True))
@@ -220,100 +258,257 @@ class SettingsTab(ttk.Frame):
         )
         self.combo_theme.pack(side="left", padx=10)
 
+    def _build_auth_settings(self, parent):
+        top_bar = ttk.Frame(parent)
+        top_bar.pack(fill="x", pady=(0, 10))
+
+        ttk.Label(
+            top_bar,
+            text="🔑 Авторизация аккаунтов (OAuth2 / Cookies)",
+            font=("Segoe UI", 12, "bold")
+        ).pack(side="left")
+
+        self.btn_instructions = ttk.Button(
+            top_bar,
+            text="❓ Инструкция по авторизации",
+            command=self.open_instructions_window
+        )
+        self.btn_instructions.pack(side="right")
+
+        self.auth_modules = {
+            "twitch": {"name": "Twitch", "module": twitch_auth, "oauth": True},
+            "youtube": {"name": "YouTube", "module": youtube_auth, "oauth": True},
+            "goodgame": {"name": "GoodGame", "module": goodgame_auth, "oauth": True},
+            "kick": {"name": "Kick", "module": kick_auth, "oauth": True, "cookie": True},
+            "livevk": {"name": "VK Live", "module": vk_auth, "oauth": True, "cookie": True},
+            "rutube": {"name": "RUTUBE", "module": None, "oauth": False, "cookie": True},
+        }
+
+        self.auth_vars = {}
+        platforms_cfg = self.app_core.config.get("platforms", {})
+        colors = theme_manager.get_theme_colors()
+
+        for pid, data in self.auth_modules.items():
+            p_cfg = platforms_cfg.get(pid, {})
+            frame = ttk.LabelFrame(parent, text=f" {data['name']} ", padding=12)
+            frame.pack(fill="x", pady=6)
+
+            top_row = ttk.Frame(frame)
+            top_row.pack(fill="x", pady=(0, 8))
+
+            status_lbl = ttk.Label(top_row, text="Статус: Проверка...", font=("Segoe UI", 10, "bold"))
+            status_lbl.pack(side="left")
+            self.auth_status_labels[pid] = status_lbl
+
+            if data["oauth"]:
+                btn_auth = ttk.Button(
+                    top_row,
+                    text="Авторизоваться",
+                    command=lambda p=pid, d=data: self.do_platform_auth(p, d)
+                )
+                btn_auth.pack(side="right")
+
+            inputs_frame = ttk.Frame(frame)
+            inputs_frame.pack(fill="x")
+
+            row = 0
+            self.auth_vars[pid] = {}
+
+            if data["oauth"]:
+                cid_var = tk.StringVar(value=str(p_cfg.get("client_id", "")))
+                csec_var = tk.StringVar(value=str(p_cfg.get("client_secret", "")))
+                self.auth_vars[pid]["client_id"] = cid_var
+                self.auth_vars[pid]["client_secret"] = csec_var
+
+                ttk.Label(inputs_frame, text="Client ID:").grid(row=row, column=0, sticky="w", pady=2)
+                ttk.Entry(inputs_frame, textvariable=cid_var, width=40).grid(row=row, column=1, sticky="ew", padx=5, pady=2)
+                row += 1
+
+                ttk.Label(inputs_frame, text="Client Secret:").grid(row=row, column=0, sticky="w", pady=2)
+                entry_sec = ttk.Entry(inputs_frame, textvariable=csec_var, width=40, show="*")
+                entry_sec.grid(row=row, column=1, sticky="ew", padx=5, pady=2)
+                row += 1
+
+            if data.get("cookie"):
+                ttk.Label(inputs_frame, text="Токен / Cookies (браузер / LocalStorage):").grid(row=row, column=0, sticky="nw", pady=2)
+                text_val = str(p_cfg.get("token", ""))
+                text_widget = tk.Text(
+                    inputs_frame,
+                    height=3,
+                    wrap="none",
+                    font=("Segoe UI", 9),
+                    background=colors["field_bg"],
+                    foreground=colors["fg"],
+                    selectbackground=colors["select_bg"],
+                    relief=tk.SOLID,
+                    borderwidth=1
+                )
+                text_widget.insert("1.0", text_val)
+                text_widget.grid(row=row, column=1, sticky="ew", padx=5, pady=2)
+                self.auth_vars[pid]["token"] = text_widget
+                row += 1
+
+            inputs_frame.columnconfigure(1, weight=1)
+
+    def _build_platforms_settings(self, parent):
         self.platform_entries = {}
         platforms_config = self.app_core.config.get("platforms", {})
 
         for plat_name in ["twitch", "youtube", "livevk", "kick", "rutube", "goodgame"]:
             plat_cfg = platforms_config.get(plat_name, {})
-            p_frame = ttk.LabelFrame(self.scrollable_frame, text=f" {plat_name.upper()} ", padding=10)
+            p_frame = ttk.LabelFrame(parent, text=f" {plat_name.upper()} ", padding=10)
             p_frame.pack(fill="x", pady=5)
 
             enabled_var = tk.BooleanVar(value=plat_cfg.get("enabled", True))
-            ttk.Checkbutton(p_frame, text="Включена", variable=enabled_var).grid(
+            ttk.Checkbutton(p_frame, text="Платформа включена", variable=enabled_var).grid(
                 row=0, column=0, columnspan=2, sticky="w", pady=(0, 5)
             )
 
             self.platform_entries[plat_name] = {"enabled": enabled_var}
 
             fields = []
-            if plat_name in ["twitch", "youtube", "goodgame"]:
-                fields.append(("client_id", "Client ID:"))
-                fields.append(("client_secret", "Client Secret:"))
+
+            # Включаем ТОЛЬКО имена каналов / стримеров
+            if plat_name in ["goodgame", "kick"]:
+                fields.append(("channel", "Имя канала (Slug/Username):"))
 
             if plat_name == "livevk":
                 fields.append(("owner_id", "Owner ID (ID или имя канала):"))
-                fields.append(("client_id", "Client ID (Необязательно):"))
-                fields.append(("client_secret", "Client Secret (Необязательно):"))
-                fields.append(("token", "Токен (JSON 'auth' или Cookies из браузера):"))
-
-            if plat_name == "goodgame":
-                fields.append(("channel", "Имя канала (Slug/Username):"))
-
-            if plat_name == "kick":
-                fields.append(("channel", "Имя канала (Slug/Username):"))
-                fields.append(("client_id", "Client ID (для Официального API):"))
-                fields.append(("client_secret", "Client Secret (для Официального API):"))
-                fields.append(("token", "Токен / Cookies браузера (для Неофициального):"))
 
             if plat_name == "rutube":
                 fields.append(("channel_id", "ID Канала или имя:"))
-                fields.append(("broadcast_id", "ID Стрима (из ссылки Студии) (необязательно):"))
-                fields.append(("token", "Studio API Token (или куки из браузера):"))
 
             row = 1
             for key, label_text in fields:
                 ttk.Label(p_frame, text=label_text).grid(row=row, column=0, sticky="w", pady=2)
 
-                is_multiline_cookie = (key == "token" and plat_name in ["livevk", "kick", "rutube"])
-
-                if is_multiline_cookie:
-                    text_val = str(plat_cfg.get(key, ""))
-                    text_widget = tk.Text(
-                        p_frame,
-                        height=4,
-                        wrap="none",
-                        font=("Segoe UI", 9),
-                        background="#2d2d2d" if "Темная" in theme_manager.get_current_theme_name() else "#ffffff",
-                        foreground="#f9f9f9" if "Темная" in theme_manager.get_current_theme_name() else "#1c1c1c",
-                        relief=tk.SOLID,
-                        borderwidth=1
-                    )
-                    text_widget.insert("1.0", text_val)
-                    text_widget.grid(row=row, column=1, sticky="ew", padx=5, pady=2)
-                    self.platform_entries[plat_name][key] = text_widget
-                else:
-                    var = tk.StringVar(value=str(plat_cfg.get(key, "")))
-                    entry = ttk.Entry(p_frame, textvariable=var, width=45)
-                    if key in ["client_secret", "token"]:
-                        entry.config(show="*")
-                    entry.grid(row=row, column=1, sticky="ew", padx=5, pady=2)
-                    self.platform_entries[plat_name][key] = var
+                var = tk.StringVar(value=str(plat_cfg.get(key, "")))
+                entry = ttk.Entry(p_frame, textvariable=var, width=45)
+                entry.grid(row=row, column=1, sticky="ew", padx=5, pady=2)
+                self.platform_entries[plat_name][key] = var
 
                 p_frame.columnconfigure(1, weight=1)
                 row += 1
 
-        self._bind_mouse_wheel(self)
+    def _build_chat_settings(self, parent):
+        frame = ttk.LabelFrame(parent, text=" Настройки Мультичата ", padding=15)
+        frame.pack(fill="x", pady=5)
+
+        ttk.Label(
+            frame,
+            text="💬 В данном разделе будут доступны расширенные параметры мультичата:",
+            font=("Segoe UI", 10, "bold")
+        ).pack(anchor="w", pady=(0, 10))
+
+        options = [
+            "• Настройка шрифта и размера текста сообщений",
+            "• Прозрачность плавающего веб-оверлея OBS",
+            "• Автоматическая фильтрация нецензурных слов",
+            "• Звуковые уведомления о новых сообщениях в чате",
+            "• Настройка собственных чат-команд (например, !ping, !socials)"
+        ]
+
+        for opt in options:
+            ttk.Label(frame, text=opt, font=("Segoe UI", 9)).pack(anchor="w", pady=2)
+
+    def _build_integrations_settings(self, parent):
+        frame = ttk.LabelFrame(parent, text=" Внешние интеграции и сервисы ", padding=15)
+        frame.pack(fill="x", pady=5)
+
+        ttk.Label(
+            frame,
+            text="🔌 Скоро: Подключение сторонних систем и ботов",
+            font=("Segoe UI", 10, "bold")
+        ).pack(anchor="w", pady=(0, 10))
+
+        integrations = [
+            "• Webhooks для оповещения в Discord / Telegram при старте стрима",
+            "• Поддержка донатов (DonationAlerts / DonatePay)",
+            "• Автоматическое управление сценами OBS Studio через OBS WebSocket",
+            "• Интеграция с StreamDeck и внешними контроллерами"
+        ]
+
+        for item in integrations:
+            ttk.Label(frame, text=item, font=("Segoe UI", 9)).pack(anchor="w", pady=2)
+
+    def update_auth_statuses(self):
+        colors = theme_manager.get_theme_colors()
+
+        for pid, data in self.auth_modules.items():
+            if pid in self.auth_status_labels:
+                lbl = self.auth_status_labels[pid]
+                if data["oauth"] and is_token_valid(pid):
+                    lbl.config(
+                        text="✅ Авторизован (OAuth токен активен)",
+                        foreground=colors["text_green"]
+                    )
+                else:
+                    p_cfg = self.app_core.config.get("platforms", {}).get(pid, {})
+                    token_val = p_cfg.get("token", "").strip()
+                    if token_val:
+                        lbl.config(
+                            text="✅ Авторизован (задан токен / cookies)",
+                            foreground=colors["text_green"]
+                        )
+                    else:
+                        lbl.config(
+                            text="❌ Не авторизован",
+                            foreground=colors["text_red"]
+                        )
+
+    def do_platform_auth(self, pid, data):
+        cid = self.auth_vars[pid]["client_id"].get().strip()
+        csec = self.auth_vars[pid]["client_secret"].get().strip()
+
+        if not cid:
+            messagebox.showwarning("Внимание", f"Укажите Client ID для {data['name']}!")
+            return
+
+        if not csec and pid in ("twitch", "youtube", "livevk", "goodgame", "kick"):
+            messagebox.showwarning("Внимание", f"Укажите Client Secret для {data['name']}!")
+            return
+
+        if pid in self.app_core.config["platforms"]:
+            self.app_core.config["platforms"][pid]["client_id"] = cid
+            self.app_core.config["platforms"][pid]["client_secret"] = csec
+            save_config(self.app_core.config)
+
+        asyncio.create_task(self._run_auth_flow(pid, data, cid, csec))
+
+    async def _run_auth_flow(self, pid, data, cid, csec):
+        logger.info(f"Запуск авторизации для {data['name']}...")
+        if pid in self.auth_status_labels:
+            self.auth_status_labels[pid].config(text="⏳ Ожидание браузера...", foreground="#fab387")
+
+        success = await data["module"].authenticate(cid, csec)
+
+        if success:
+            messagebox.showinfo("Успех", f"Авторизация {data['name']} прошла успешно!")
+            self.app_core.event_bus.emit("plugins.loaded", {})
+        else:
+            messagebox.showerror("Ошибка", f"Не удалось авторизовать {data['name']}. Проверьте логи.")
+
+        self.update_auth_statuses()
 
     def open_instructions_window(self):
-        """Открывает или выводит на передний план отдельное окно с инструкцией."""
         if self.instructions_win is not None and self.instructions_win.winfo_exists():
             self.instructions_win.lift()
             self.instructions_win.focus_force()
         else:
             self.instructions_win = InstructionsWindow(self.winfo_toplevel())
 
-    def _on_mouse_wheel(self, event):
+    def _on_mouse_wheel(self, event, canvas):
         if event.num == 5 or event.delta < 0:
-            self.canvas.yview_scroll(1, "units")
+            canvas.yview_scroll(1, "units")
         elif event.num == 4 or event.delta > 0:
-            self.canvas.yview_scroll(-1, "units")
+            canvas.yview_scroll(-1, "units")
 
-    def _bind_mouse_wheel(self, widget):
-        widget.bind("<MouseWheel>", self._on_mouse_wheel, add="+")
-        widget.bind("<Button-4>", self._on_mouse_wheel, add="+")
-        widget.bind("<Button-5>", self._on_mouse_wheel, add="+")
+    def _bind_mouse_wheel(self, widget, canvas):
+        widget.bind("<MouseWheel>", lambda e: self._on_mouse_wheel(e, canvas), add="+")
+        widget.bind("<Button-4>", lambda e: self._on_mouse_wheel(e, canvas), add="+")
+        widget.bind("<Button-5>", lambda e: self._on_mouse_wheel(e, canvas), add="+")
         for child in widget.winfo_children():
-            self._bind_mouse_wheel(child)
+            self._bind_mouse_wheel(child, canvas)
 
     def save_settings(self):
         self.btn_save.config(state="disabled")
@@ -335,11 +530,18 @@ class SettingsTab(ttk.Frame):
             selected_theme = self.theme_var.get()
             db.set_setting("theme_name", selected_theme)
 
-            for plat_name, vars_dict in self.platform_entries.items():
-                if plat_name not in new_config["platforms"]:
-                    new_config["platforms"][plat_name] = {}
+            # 1. Сохраняем данные авторизации (Client ID, Secret, Токены/Куки) из подкатегории "Авторизация"
+            for pid, vars_dict in self.auth_vars.items():
+                plat_cfg = new_config["platforms"].setdefault(pid, {})
+                for k, v in vars_dict.items():
+                    if isinstance(v, tk.Text):
+                        plat_cfg[k] = v.get("1.0", tk.END).strip()
+                    elif isinstance(v, tk.StringVar):
+                        plat_cfg[k] = v.get().strip()
 
-                plat_cfg = new_config["platforms"][plat_name]
+            # 2. Сохраняем имена каналов и статус активности из подкатегории "Платформы"
+            for plat_name, vars_dict in self.platform_entries.items():
+                plat_cfg = new_config["platforms"].setdefault(plat_name, {})
                 plat_cfg["enabled"] = vars_dict["enabled"].get()
 
                 for key, var in vars_dict.items():
@@ -354,11 +556,9 @@ class SettingsTab(ttk.Frame):
             theme_manager.apply_theme(self.app_core.gui.root)
             self.app_core.gui.apply_theme_to_custom_widgets()
 
-            messagebox.showinfo("Успех", "Настройки успешно обновлены!")
+            messagebox.showinfo("Успех", "Все настройки успешно сохранены!")
             self.app_core.event_bus.emit("plugins.loaded", {})
-
-            if hasattr(self.app_core.gui, "tab_auth"):
-                self.app_core.gui.tab_auth.update_statuses()
+            self.update_auth_statuses()
 
         except Exception as e:
             messagebox.showerror("Ошибка", f"Не удалось сохранить настройки: {e}")

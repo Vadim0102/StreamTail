@@ -6,7 +6,6 @@ import sys
 from PIL import Image, ImageDraw
 
 from app.utils.logger import logger
-from app.ui.desktop.auth_tab import AuthTab
 from app.ui.desktop.settings_tab import SettingsTab
 from app.ui.desktop.main_window.event_log_panel import EventLogPanel
 from app.ui.desktop.main_window.obs_dock import OBSDockWindow
@@ -40,7 +39,7 @@ class StreamTailGUI(ChatPanelMixin):
         self._set_window_icon()
         self._build_ui()
         self._subscribe_events()
-        self._setup_loguru_sink()  # Подключение глобального перехватчика логов
+        self._setup_loguru_sink()
 
         self.tray_icon = None
         self.obs_dock = None
@@ -66,7 +65,6 @@ class StreamTailGUI(ChatPanelMixin):
                 logger.debug(f"Ошибка установки иконки главного окна: {e}")
 
     def _setup_loguru_sink(self):
-        """Интегрирует все логи системного логгера Loguru в панель логов GUI."""
         from loguru import logger as loguru_logger
 
         def gui_log_sink(message):
@@ -79,23 +77,20 @@ class StreamTailGUI(ChatPanelMixin):
                 if level_name == "WARNING":
                     tag = "warn"
                 elif level_name in ("ERROR", "CRITICAL"):
-                    tag = "offline"  # Красный цвет текста для ошибок
+                    tag = "offline"
 
                 log_line = f"[{level_name}] {msg_text}"
 
-                # Безопасное планирование вставки текста в GUI из любого потока
                 if hasattr(self, "log_panel") and self.log_panel.winfo_exists():
                     self.root.after(0, self.log_panel.append, log_line, tag)
             except Exception:
                 pass
 
-        # Сохраняем ID обработчика, чтобы иметь возможность удалить его при выходе
         self._gui_sink_id = loguru_logger.add(
             gui_log_sink, level="INFO", format="{message}", backtrace=False, diagnose=False
         )
 
     def remove_loguru_sink(self):
-        """Безопасно отключает перехватчик логов перед закрытием окон."""
         if hasattr(self, "_gui_sink_id"):
             from loguru import logger as loguru_logger
             try:
@@ -122,6 +117,7 @@ class StreamTailGUI(ChatPanelMixin):
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10, 0))
 
+        # 1. Дашборд
         self.tab_dashboard = ttk.Frame(self.notebook, padding=10)
         self.notebook.add(self.tab_dashboard, text=" 📺  Дашборд ")
 
@@ -158,16 +154,16 @@ class StreamTailGUI(ChatPanelMixin):
         self.loading_label = ttk.Label(self.dash_frame, text="⏳ Загрузка...", font=("Segoe UI", 12))
         self.loading_label.pack(expand=True)
 
-        self.tab_settings = SettingsTab(self.notebook, self.app_core)
-        self.notebook.add(self.tab_settings, text=" ⚙️ Настройки ")
-
-        self.tab_auth = AuthTab(self.notebook, self.app_core)
-        self.notebook.add(self.tab_auth, text=" 🔑  Авторизация ")
-
+        # 2. Мультичат
         self.tab_chat = ttk.Frame(self.notebook, padding=10)
         self.notebook.add(self.tab_chat, text=" 💬  Мультичат ")
         self._build_chat_tab()
 
+        # 3. Настройки (с подкатегориями внутри)
+        self.tab_settings = SettingsTab(self.notebook, self.app_core)
+        self.notebook.add(self.tab_settings, text=" ⚙️  Настройки ")
+
+        # 4. Лог событий
         self.tab_log = ttk.Frame(self.notebook, padding=10)
         self.notebook.add(self.tab_log, text=" 📋  Лог событий ")
         self.log_panel = EventLogPanel(self.tab_log)
@@ -206,10 +202,9 @@ class StreamTailGUI(ChatPanelMixin):
             self.log_panel.text.tag_configure("warn", foreground=colors["text_sec"])
 
         if hasattr(self, "tab_settings") and self.tab_settings.winfo_exists():
-            if hasattr(self.tab_settings, "canvas") and self.tab_settings.canvas.winfo_exists():
-                self.tab_settings.canvas.configure(
-                    background=colors["bg"]
-                )
+            if hasattr(self.tab_settings, "apply_theme_to_widgets"):
+                self.tab_settings.apply_theme_to_widgets()
+
             if getattr(self.tab_settings, "instructions_win", None) and self.tab_settings.instructions_win.winfo_exists():
                 self.tab_settings.instructions_win.colors = colors
                 self.tab_settings.instructions_win.configure(bg=colors["bg"])
@@ -317,8 +312,6 @@ class StreamTailGUI(ChatPanelMixin):
 
                 for card in self.cards.values():
                     card.combo_game['values'] = games
-            else:
-                pass
 
     def _subscribe_events(self):
         self.app_core.event_bus.subscribe("plugins.loaded", self._on_plugins_loaded)
@@ -330,9 +323,6 @@ class StreamTailGUI(ChatPanelMixin):
 
     def _on_plugins_loaded(self, data: dict):
         self._build_platform_cards()
-        # Новая строчка: запуск реактивного ожидания истории по факту готовности плагинов
-        if hasattr(self, "init_history_loading_state"):
-            self.init_history_loading_state()
 
     def _on_status_checked(self, data: dict):
         platform = data.get("platform", "?")
@@ -450,13 +440,9 @@ class StreamTailGUI(ChatPanelMixin):
 
     def _quit_app(self):
         logger.info("Закрытие приложения...")
-        # Безопасный асинхронный выход
         asyncio.create_task(self._quit_app_async())
 
     async def _quit_app_async(self):
-        # 1. Сначала отключаем перехватчик логов во избежание TclError при уничтожении виджетов
         self.remove_loguru_sink()
-        # 2. Ожидаем завершения всех фоновых задач, гасим серверы и закрываем сокеты чатов
         await self.app_core.shutdown_async()
-        # 3. Уничтожаем окно Tkinter в последнюю очередь, мягко прерывая async_mainloop
         self.root.destroy()
