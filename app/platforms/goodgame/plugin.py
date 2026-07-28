@@ -20,6 +20,19 @@ class GoodGamePlugin(BasePlugin):
         from app.platforms.goodgame.chat import GoodGameChatClient
         self.chat_client = GoodGameChatClient(self)
 
+    def get_icon_image(self):
+        from PIL import Image, ImageDraw
+
+        img = Image.new("RGBA", (14, 14), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+
+        draw.ellipse([1, 1, 12, 12], fill="#F68B1F")
+
+        draw.arc([3, 3, 10, 10], 30, 320, fill="white", width=2)
+        draw.rectangle([7, 6, 10, 8], fill="white")
+
+        return img
+
     @property
     def token_data(self):
         return get_token("goodgame") or {}

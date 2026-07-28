@@ -11,7 +11,7 @@ class YouTubeChatClient:
         self.plugin = plugin
         self._thread = None
         self._chat_running = False
-        self._main_loop = None  # Ссылка на запущенный event loop главного потока
+        self._main_loop = None
 
     async def start(self):
         if self._chat_running:
@@ -28,7 +28,7 @@ class YouTubeChatClient:
         logger.info("YouTube Chat: запущен фоновый поток pytchat.")
 
     async def _load_initial_history(self):
-        await asyncio.sleep(2)  # Даем время на определение liveChatId в планировщике
+        await asyncio.sleep(2)
         if not self.plugin.token:
             self._emit_history_loaded()
             return
@@ -38,7 +38,7 @@ class YouTubeChatClient:
             items = await self.plugin.api_client.fetch_chat_history(self.plugin.broadcast_id)
             if items:
                 for item in items:
-                    msg = self._parse_api_message(item)
+                    msg = self._parse_api_message(item, is_history=True)
                     if msg:
                         self._emit_message(msg)
         except Exception as e:
@@ -52,7 +52,7 @@ class YouTubeChatClient:
         if bus:
             bus.emit("chat.history_loaded", {"platform": "youtube"})
 
-    def _parse_api_message(self, item: dict) -> ChatMessage | None:
+    def _parse_api_message(self, item: dict, is_history: bool = False) -> ChatMessage | None:
         try:
             snippet = item.get("snippet", {})
             author_details = item.get("authorDetails", {})
@@ -102,13 +102,15 @@ class YouTubeChatClient:
                 platform="youtube",
                 author=author,
                 text=msg_text,
-                timestamp=timestamp
+                timestamp=timestamp,
+                is_history=is_history
             )
         except Exception as e:
             logger.error(f"YouTube Chat: ошибка парсинга сообщения из истории: {e!r}")
             return None
 
-    def _parse_message(self, c) -> ChatMessage | None:
+    def _parse_message(self, c, is_history: bool = False) -> ChatMessage | None:
+        """Парсинг сообщений из потока pytchat."""
         try:
             author_obj = c.author
             badges_list = []
@@ -149,14 +151,14 @@ class YouTubeChatClient:
                 platform="youtube",
                 author=author,
                 text=message_text,
-                timestamp=timestamp
+                timestamp=timestamp,
+                is_history=is_history
             )
         except Exception as e:
             logger.error(f"YouTube Chat: ошибка парсинга сообщения pytchat: {e!r}")
             return None
 
     def _emit_message(self, msg: ChatMessage):
-        # Перенос мутации словаря кэша в главный поток для предотвращения Data Race
         if msg.id:
             self.plugin._chat_history_cache[msg.id] = {
                 "author_id": msg.author.id,
@@ -185,17 +187,20 @@ class YouTubeChatClient:
                 time.sleep(5)
                 continue
 
-            logger.info(f"YouTube Chat: мгновенное подключение к трансляции ID={broadcast_id}...")
+            logger.info(f"YouTube Chat: подключение к трансляции ID={broadcast_id}...")
             try:
                 chat = pytchat.create(video_id=broadcast_id, interruptable=False)
+                first_poll = True  # Первый запрос из pytchat содержит старый буфер сообщений
 
                 while self._chat_running and chat.is_alive():
                     data = chat.get()
                     if data and data.items:
                         for c in data.items:
-                            msg = self._parse_message(c)
+                            # Маркируем первый пакет сообщений как историю
+                            msg = self._parse_message(c, is_history=first_poll)
                             if msg:
                                 self._main_loop.call_soon_threadsafe(self._emit_message, msg)
+                        first_poll = False  # Последующие пакеты являются новыми реальными сообщениями
 
                     time.sleep(0.1)
 
@@ -206,6 +211,4 @@ class YouTubeChatClient:
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 60)
             finally:
-                logger.debug("YouTube Chat: поток чтения завершил итерацию.")
-                time.sleep(5)  # Защитная пауза перед созданием нового объекта подключения
-
+                time.sleep(5)

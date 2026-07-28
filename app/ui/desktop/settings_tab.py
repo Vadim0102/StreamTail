@@ -16,8 +16,6 @@ from app.utils.logger import logger
 
 
 class InstructionsWindow(tk.Toplevel):
-    """Отдельное окно с инструкцией по настройке платформ и кликабельными ссылками."""
-
     def __init__(self, parent, *args, **kwargs):
         super().__init__(parent, *args, **kwargs)
         self.title("❓ Инструкция: Настройка платформ и OAuth2")
@@ -97,7 +95,7 @@ class InstructionsWindow(tk.Toplevel):
                 with open(path, "r", encoding="utf-8") as f:
                     return f.read()
         except Exception as e:
-            logger.debug(f"Не удалось загрузить инструкции из внешнего файла: {e!r}")
+            logger.debug(f"Не удалось загрузить инструкции: {e!r}")
 
         return "Ошибка: Файл инструкций 'assets/instructions.txt' не найден."
 
@@ -173,7 +171,6 @@ class SettingsTab(ttk.Frame):
         return scrollable_content, canvas
 
     def apply_theme_to_widgets(self):
-        """Динамически обновляет цвета холстов и внутренних текстовых полей при смене темы."""
         colors = theme_manager.get_theme_colors()
         for canvas in self.sub_canvases:
             if canvas.winfo_exists():
@@ -198,23 +195,23 @@ class SettingsTab(ttk.Frame):
         self.sub_notebook = ttk.Notebook(self)
         self.sub_notebook.pack(fill="both", expand=True)
 
-        # 1. Подкатегория: Основные
+        # 1. Основные
         self.sub_main, self.canvas_main = self._create_scrollable_subtab(self.sub_notebook, " ⚙️ Основные ")
         self._build_main_settings(self.sub_main)
 
-        # 2. Подкатегория: Авторизация (Все токены, ключи и OAuth2 здесь)
+        # 2. Авторизация
         self.sub_auth, self.canvas_auth = self._create_scrollable_subtab(self.sub_notebook, " 🔑 Авторизация ")
         self._build_auth_settings(self.sub_auth)
 
-        # 3. Подкатегория: Платформы (Только имена стримера и переключатели активности)
+        # 3. Платформы
         self.sub_platforms, self.canvas_platforms = self._create_scrollable_subtab(self.sub_notebook, " 🌐 Платформы ")
         self._build_platforms_settings(self.sub_platforms)
 
-        # 4. Подкатегория: Чат
+        # 4. Чат
         self.sub_chat, self.canvas_chat = self._create_scrollable_subtab(self.sub_notebook, " 💬 Чат ")
         self._build_chat_settings(self.sub_chat)
 
-        # 5. Подкатегория: Интеграции
+        # 5. Интеграции
         self.sub_integrations, self.canvas_integrations = self._create_scrollable_subtab(self.sub_notebook, " 🔌 Интеграции ")
         self._build_integrations_settings(self.sub_integrations)
 
@@ -290,8 +287,25 @@ class SettingsTab(ttk.Frame):
 
         for pid, data in self.auth_modules.items():
             p_cfg = platforms_cfg.get(pid, {})
-            frame = ttk.LabelFrame(parent, text=f" {data['name']} ", padding=12)
+
+            # Карточка платформы в подвкладке Авторизация
+            frame = ttk.LabelFrame(parent, padding=12)
             frame.pack(fill="x", pady=6)
+
+            # Внутренний заголовок с иконкой
+            plugin = self.app_core.plugin_manager.get(pid)
+            p_photo = plugin.get_icon_photo() if (plugin and hasattr(plugin, "get_icon_photo")) else None
+
+            header_row = ttk.Frame(frame)
+            header_row.pack(fill="x", anchor="w", pady=(0, 8))
+
+            if p_photo:
+                lbl_img = ttk.Label(header_row, image=p_photo)
+                lbl_img.image = p_photo
+                lbl_img.pack(side="left", padx=(0, 6))
+
+            lbl_txt = ttk.Label(header_row, text=data['name'], font=("Segoe UI", 11, "bold"))
+            lbl_txt.pack(side="left")
 
             top_row = ttk.Frame(frame)
             top_row.pack(fill="x", pady=(0, 8))
@@ -356,19 +370,34 @@ class SettingsTab(ttk.Frame):
 
         for plat_name in ["twitch", "youtube", "livevk", "kick", "rutube", "goodgame"]:
             plat_cfg = platforms_config.get(plat_name, {})
-            p_frame = ttk.LabelFrame(parent, text=f" {plat_name.upper()} ", padding=10)
+
+            p_frame = ttk.LabelFrame(parent, padding=10)
             p_frame.pack(fill="x", pady=5)
+
+            # Внутренний заголовок блока с иконкой
+            plugin = self.app_core.plugin_manager.get(plat_name)
+            p_photo = plugin.get_icon_photo() if (plugin and hasattr(plugin, "get_icon_photo")) else None
+
+            header_row = ttk.Frame(p_frame)
+            header_row.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+
+            if p_photo:
+                lbl_img = ttk.Label(header_row, image=p_photo)
+                lbl_img.image = p_photo
+                lbl_img.pack(side="left", padx=(0, 6))
+
+            lbl_txt = ttk.Label(header_row, text=plat_name.upper(), font=("Segoe UI", 11, "bold"))
+            lbl_txt.pack(side="left")
 
             enabled_var = tk.BooleanVar(value=plat_cfg.get("enabled", True))
             ttk.Checkbutton(p_frame, text="Платформа включена", variable=enabled_var).grid(
-                row=0, column=0, columnspan=2, sticky="w", pady=(0, 5)
+                row=1, column=0, columnspan=2, sticky="w", pady=(0, 5)
             )
 
             self.platform_entries[plat_name] = {"enabled": enabled_var}
 
             fields = []
 
-            # Включаем ТОЛЬКО имена каналов / стримеров
             if plat_name in ["goodgame", "kick"]:
                 fields.append(("channel", "Имя канала (Slug/Username):"))
 
@@ -378,7 +407,7 @@ class SettingsTab(ttk.Frame):
             if plat_name == "rutube":
                 fields.append(("channel_id", "ID Канала или имя:"))
 
-            row = 1
+            row = 2
             for key, label_text in fields:
                 ttk.Label(p_frame, text=label_text).grid(row=row, column=0, sticky="w", pady=2)
 
@@ -530,7 +559,6 @@ class SettingsTab(ttk.Frame):
             selected_theme = self.theme_var.get()
             db.set_setting("theme_name", selected_theme)
 
-            # 1. Сохраняем данные авторизации (Client ID, Secret, Токены/Куки) из подкатегории "Авторизация"
             for pid, vars_dict in self.auth_vars.items():
                 plat_cfg = new_config["platforms"].setdefault(pid, {})
                 for k, v in vars_dict.items():
@@ -539,7 +567,6 @@ class SettingsTab(ttk.Frame):
                     elif isinstance(v, tk.StringVar):
                         plat_cfg[k] = v.get().strip()
 
-            # 2. Сохраняем имена каналов и статус активности из подкатегории "Платформы"
             for plat_name, vars_dict in self.platform_entries.items():
                 plat_cfg = new_config["platforms"].setdefault(plat_name, {})
                 plat_cfg["enabled"] = vars_dict["enabled"].get()

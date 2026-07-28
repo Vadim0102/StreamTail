@@ -12,11 +12,15 @@ from app.utils.config import load_config, save_config
 from app.utils.logger import logger
 from app.ui.desktop.main_window import StreamTailGUI
 from app.ui.web.api import start_web_server
+import time
 
 
 class StreamTailApp:
     def __init__(self):
         self._is_shutdown = False
+        # Фиксируем точное время запуска программы в миллисекундах
+        self.start_time_ms = int(time.time() * 1000)
+
         self.config = load_config()
         self.event_bus = EventBus()
         self.plugin_manager = PluginManager(self.config)
@@ -43,9 +47,26 @@ class StreamTailApp:
         start_web_server(self)
 
         from app.ui.web.api import broadcast_chat_message_to_web
+
+        def _should_send_to_overlay(data: dict) -> bool:
+            """Строгий фильтр: блокирует передачу в оверлей любых старых/исторических сообщений."""
+            if not data or not isinstance(data, dict):
+                return False
+
+            # 1. Если явный флаг истории
+            if data.get("is_history"):
+                return False
+
+            # 2. Если время сообщения раньше, чем запуск приложения (с запасом 5 сек)
+            msg_ts = data.get("timestamp", 0)
+            if msg_ts and msg_ts < (self.start_time_ms - 5000):
+                return False
+
+            return True
+
         self.event_bus.subscribe(
             "chat.message_received",
-            lambda data: asyncio.create_task(broadcast_chat_message_to_web(data))
+            lambda data: asyncio.create_task(broadcast_chat_message_to_web(data)) if _should_send_to_overlay(data) else None
         )
 
         self.event_bus.subscribe(
@@ -113,7 +134,6 @@ class StreamTailApp:
                     asyncio.create_task(plugin.stop_chat_listener())
 
     async def shutdown_async(self):
-        """Асинхронная процедура последовательного, гарантированного освобождения системных ресурсов."""
         if self._is_shutdown:
             return
         self._is_shutdown = True
@@ -121,21 +141,18 @@ class StreamTailApp:
         logger.info("Остановка StreamTail...")
         self.scheduler.stop()
 
-        # 1. Плавный останов Uvicorn
         from app.ui.web.api import stop_web_server
         try:
             await stop_web_server()
         except Exception as e:
             logger.debug(f"Ошибка при останове веб-сервера: {e!r}")
 
-        # 2. Закрытие глобального пула HTTP-соединений общего HTTP-клиента
         from app.utils.http_client import close_shared_client
         try:
             await close_shared_client()
         except Exception as e:
             logger.debug(f"Ошибка при закрытии HTTP-пула соединений: {e!r}")
 
-        # 3. Остановка слушателей чата и фонового EventSub веб-сокета
         stop_tasks = []
         for name, plugin in self.plugin_manager.all().items():
             if hasattr(plugin, "stop_chat_listener"):
@@ -144,7 +161,6 @@ class StreamTailApp:
             await asyncio.gather(*stop_tasks, return_exceptions=True)
 
     def shutdown(self):
-        """Синхронный фасад закрытия (например, для блока finally при аварийном завершении)."""
         if self._is_shutdown:
             return
 
@@ -156,7 +172,6 @@ class StreamTailApp:
         except Exception:
             pass
 
-        # Резервный синхронный фолбек при недоступности Event Loop
         self._is_shutdown = True
         self.scheduler.stop()
         for name, plugin in self.plugin_manager.all().items():

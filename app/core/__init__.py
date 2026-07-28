@@ -1,5 +1,5 @@
 """
 Ядро системы: шина событий, планировщик задач, внедрение зависимостей и управление плагинами.
 """
-__version__ = "3.3.0"   # VERSION
+__version__ = "3.4.0"   # VERSION
 __all__ = ["StreamTailApp", "EventBus", "PluginManager", "Scheduler", "container"]

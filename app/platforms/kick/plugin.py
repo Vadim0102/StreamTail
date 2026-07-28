@@ -16,6 +16,21 @@ class KickPlugin(BasePlugin):
         self._BASE_V2 = "https://kick.com/api/v2"
         self._app_token = ""
 
+    def get_icon_image(self):
+        from PIL import Image, ImageDraw
+
+        img = Image.new("RGBA", (14, 14), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+
+        draw.rounded_rectangle([1, 1, 12, 12], radius=2, fill="#53FC18")
+
+        draw.rectangle([4, 3, 5, 10], fill="black")
+        draw.rectangle([5, 6, 9, 7], fill="black")
+        draw.polygon([(5, 6), (9, 3), (9, 5)], fill="black")
+        draw.polygon([(5, 7), (9, 10), (9, 8)], fill="black")
+
+        return img
+
     @property
     def token_data(self) -> dict:
         from app.auth.token_store import get_token

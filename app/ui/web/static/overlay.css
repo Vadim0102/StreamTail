@@ -1,66 +1,139 @@
-body {
-    font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-    background-color: transparent;
-    margin: 0;
-    padding: 15px;
-    overflow: hidden;
-    color: #ffffff;
-    text-shadow: 1px 1px 2px #000, -1px -1px 2px #000, 1px -1px 2px #000, -1px 1px 2px #000;
+* {
+    box-sizing: border-box;
 }
+
+html, body {
+    margin: 0;
+    padding: 0;
+    background-color: transparent;
+    overflow-x: hidden;
+    font-family: 'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+    color: #f5f5f7;
+    scroll-behavior: smooth;
+}
+
+/* Скрываем полосу прокрутки в OBS */
+::-webkit-scrollbar {
+    display: none;
+}
+
+/* Контейнер чата */
 #chat-container {
     display: flex;
     flex-direction: column;
-    justify-content: flex-end;
-    height: 95vh;
-    max-width: 450px;
+    justify-content: flex-start;
+    padding: 15px;
+    max-width: 460px;
+    gap: 8px;
+    min-height: 100vh;
 }
+
+/* Карточка сообщения Glassmorphism */
 .message-box {
-    background: rgba(30, 30, 46, 0.80);
-    border-radius: 8px;
+    background: rgba(24, 24, 37, 0.82);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
     padding: 8px 12px;
-    margin-top: 6px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
     border-left: 4px solid #89b4fa;
-    animation: slideIn 0.3s ease-out forwards;
     font-size: 14px;
-    line-height: 1.4;
-    transition: all 0.4s ease;
+    line-height: 1.45;
+    transition: opacity 0.4s ease, transform 0.4s ease, max-height 0.4s ease, padding 0.4s ease, margin 0.4s ease;
+    opacity: 0;
+    animation: slideInDown 0.35s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    transform-origin: top left;
+    max-height: 300px;
 }
+
+/* Плавное сгорание / исчезновение */
+.message-box.fading-out {
+    opacity: 0 !important;
+    transform: scale(0.95) translateY(-6px);
+    max-height: 0 !important;
+    padding-top: 0 !important;
+    padding-bottom: 0 !important;
+    margin-top: -8px !important;
+    border-width: 0 !important;
+    pointer-events: none;
+}
+
+/* Цвета платформ */
 .platform-twitch { border-left-color: #a28cf2; }
 .platform-youtube { border-left-color: #f28c8c; }
-.platform-kick { border-left-color: #8cf290; }
+.platform-kick { border-left-color: #53fc18; }
 .platform-livevk { border-left-color: #8caef2; }
 .platform-goodgame { border-left-color: #f2b58c; }
 .platform-rutube { border-left-color: #8ce2f2; }
 
-.author-name {
-    font-weight: bold;
+.message-header {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     margin-right: 6px;
+    vertical-align: middle;
 }
-.badge {
-    display: inline-block;
-    padding: 1px 4px;
-    font-size: 9px;
-    border-radius: 3px;
-    margin-right: 4px;
-    text-transform: uppercase;
-    font-weight: 800;
-    color: #11111b;
+
+.platform-icon {
+    width: 16px;
+    height: 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
 }
-.badge-owner { background-color: #f38ba8; }
-.badge-moderator { background-color: #a6e3a1; }
-.badge-subscriber { background-color: #fab387; }
+
+.platform-twitch .platform-icon { color: #a28cf2; }
+.platform-youtube .platform-icon { color: #f28c8c; }
+.platform-kick .platform-icon { color: #53fc18; }
+.platform-livevk .platform-icon { color: #8caef2; }
+.platform-goodgame .platform-icon { color: #f2b58c; }
+.platform-rutube .platform-icon { color: #8ce2f2; }
+
+.badges-wrapper {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+}
+
+.badge-icon {
+    width: 15px;
+    height: 15px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+.author-name {
+    font-weight: 700;
+    font-size: 14px;
+    letter-spacing: 0.1px;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+}
 
 .text-content {
     word-wrap: break-word;
+    word-break: break-word;
+    color: #cdd6f4;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.7);
+    vertical-align: middle;
 }
 
 .text-content a {
     color: #89b4fa;
     text-decoration: underline;
-    word-break: break-all;
+    text-underline-offset: 3px;
 }
 
-@keyframes slideIn {
-    from { transform: translateX(-30px); opacity: 0; }
-    to { transform: translateX(0); opacity: 1; }
+@keyframes slideInDown {
+    from {
+        opacity: 0;
+        transform: translateY(-12px) scale(0.97);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0) scale(1);
+    }
 }

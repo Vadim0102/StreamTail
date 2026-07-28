@@ -23,6 +23,7 @@ class ChatMessage:
     author: ChatAuthor
     text: str
     timestamp: int           # UNIX-время в миллисекундах
+    is_history: bool = False # Флаг старого исторического сообщения при старте
 
     def __post_init__(self):
         if self.text:
@@ -34,5 +35,6 @@ class ChatMessage:
             "platform": self.platform,
             "author": self.author.to_dict(),
             "text": self.text,
-            "timestamp": self.timestamp
+            "timestamp": self.timestamp,
+            "is_history": self.is_history
         }

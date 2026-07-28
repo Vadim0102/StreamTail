@@ -8,10 +8,11 @@ import webbrowser
 
 from app.utils.logger import logger
 from app.utils.text_utils import clean_redirect_links
+from app.utils.icon_manager import get_badge_icon_photo
 
 
 class ChatPanelMixin:
-    """Примесь логики Мультичата для основного GUI с умной дебаунс-сортировкой и автоскроллом."""
+    """Примесь логики Мультичата с вызовом встроенных иконок из плагинов платформ."""
 
     def _build_chat_tab(self):
         frame = self.tab_chat
@@ -91,11 +92,8 @@ class ChatPanelMixin:
         self.reply_parent_author = None
         self.reply_platform = None
 
-        # Кэш сообщений в памяти
         self.visible_messages = []
         self.max_display_messages = 300
-
-        # Переменные управления дебаунс-сортировкой
         self._sort_timer_id = None
 
     def start_reply(self, platform, author_name, msg_id):
@@ -151,6 +149,7 @@ class ChatPanelMixin:
         platform = data.get("platform", "sys").lower()
         author_name = data.get("author", {}).get("name", "User")
         author_id = data.get("author", {}).get("id", "")
+        badges = data.get("author", {}).get("badges", [])
         text = clean_redirect_links(data.get("text", ""))
         msg_id = data.get("id", "")
 
@@ -169,9 +168,9 @@ class ChatPanelMixin:
         else:
             timestamp = int(time.time() * 1000)
 
-        self.root.after(0, self._process_and_render_message, platform, author_name, text, msg_id, author_id, timestamp)
+        self.root.after(0, self._process_and_render_message, platform, author_name, text, msg_id, author_id, timestamp, badges)
 
-    def _process_and_render_message(self, platform, author, text, msg_id, author_id, timestamp):
+    def _process_and_render_message(self, platform, author, text, msg_id, author_id, timestamp, badges=None):
         if msg_id:
             for m in self.visible_messages:
                 if m["msg_id"] == msg_id and m["platform"] == platform:
@@ -184,6 +183,7 @@ class ChatPanelMixin:
             "msg_id": msg_id,
             "author_id": author_id,
             "timestamp": timestamp,
+            "badges": badges or [],
             "tag": None,
         }
 
@@ -192,7 +192,7 @@ class ChatPanelMixin:
             is_out_of_order = True
 
         self.visible_messages.append(msg_obj)
-        msg_obj["tag"] = self._append_chat_message_gui(platform, author, text, msg_id, author_id, timestamp)
+        msg_obj["tag"] = self._append_chat_message_gui(platform, author, text, msg_id, author_id, timestamp, badges)
 
         if len(self.visible_messages) > self.max_display_messages:
             old_msg = self.visible_messages.pop(0)
@@ -226,7 +226,6 @@ class ChatPanelMixin:
             self.visible_messages = self.visible_messages[-self.max_display_messages:]
 
         self._redraw_all_messages()
-        logger.debug("Multi-chat: Выполнена отложенная хронологическая сортировка сообщений.")
 
     def _redraw_all_messages(self):
         self.chat_text.config(state=tk.NORMAL)
@@ -245,12 +244,13 @@ class ChatPanelMixin:
                 msg["text"],
                 msg["msg_id"],
                 msg["author_id"],
-                msg["timestamp"]
+                msg["timestamp"],
+                msg.get("badges", [])
             )
 
         self.chat_text.see(tk.END)
 
-    def _append_chat_message_gui(self, platform, author, text, msg_id, author_id, timestamp):
+    def _append_chat_message_gui(self, platform, author, text, msg_id, author_id, timestamp, badges=None):
         platform = platform.lower()
 
         if author.startswith("@"):
@@ -266,9 +266,36 @@ class ChatPanelMixin:
 
         start_index = self.chat_text.index("end-1c")
 
+        # 1. Время отправки
         self.chat_text.insert(tk.END, f"[{ts}] ", "time")
-        self.chat_text.insert(tk.END, f"[{platform.upper()}] ", "platform_tag")
 
+        # 2. ИКОНКА ПЛАТФОРМЫ (Безопасное извлечение с фолбэком)
+        p_photo = None
+        plugin = self.app_core.plugin_manager.get(platform)
+        if plugin and hasattr(plugin, "get_icon_photo"):
+            try:
+                p_photo = plugin.get_icon_photo()
+            except Exception as ex:
+                logger.debug(f"ChatPanel: ошибка загрузки иконки для {platform}: {ex!r}")
+
+        if p_photo:
+            self.chat_text.image_create(tk.END, image=p_photo, align="center")
+            self.chat_text.insert(tk.END, " ")
+        else:
+            self.chat_text.insert(tk.END, f"[{platform.upper()}] ", "platform_tag")
+
+        # 3. ИКОНКИ РОЛЕЙ (Корона 👑, Щит 🛡️, Звезда ⭐)
+        if badges:
+            for b_key in badges:
+                try:
+                    b_photo = get_badge_icon_photo(b_key)
+                    if b_photo:
+                        self.chat_text.image_create(tk.END, image=b_photo, align="center")
+                        self.chat_text.insert(tk.END, " ")
+                except Exception:
+                    pass
+
+        # 4. Имя автора
         name_tag = "other_name"
         if platform == "twitch":
             name_tag = "twitch_name"
@@ -283,7 +310,7 @@ class ChatPanelMixin:
 
         self.chat_text.insert(tk.END, f"{author}: ", name_tag)
 
-        # Выделение кликабельных ссылок в тексте сообщения
+        # 5. Текст сообщения + Ссылки
         url_pattern = re.compile(r'https?://[^\s<>"]+', re.IGNORECASE)
         last_pos = 0
 
@@ -425,7 +452,6 @@ class ChatPanelMixin:
             if tag.startswith("meta|"):
                 meta_tag = tag
             elif tag.startswith("url_"):
-                # Нажатие правее/левее поверх ссылки
                 ranges = self.chat_text.tag_ranges(tag)
                 if ranges:
                     clicked_url = self.chat_text.get(ranges[0], ranges[1]).strip()
@@ -460,7 +486,6 @@ class ChatPanelMixin:
 
         menu = tk.Menu(self.root, tearoff=0)
 
-        # Контекстные действия для клика по ссылке
         if clicked_url:
             menu.add_command(
                 label=f"🔗 Открыть ссылку ({clicked_url[:30]}...)",

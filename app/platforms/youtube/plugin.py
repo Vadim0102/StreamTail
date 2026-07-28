@@ -19,6 +19,17 @@ class YouTubePlugin(BasePlugin):
         self._chat_history_cache = {}  # Временная история чата (ID -> Данные сообщения)
         self._token_refresh_lock = asyncio.Lock()
 
+    def get_icon_image(self):
+        from PIL import Image, ImageDraw
+
+        img = Image.new("RGBA", (14, 14), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+
+        draw.rounded_rectangle([0, 2, 13, 11], radius=3, fill="#FF0000")
+        draw.polygon([(5, 4), (10, 7), (5, 10)], fill="#FFFFFF")
+
+        return img
+
     @property
     def token_data(self):
         return get_token("youtube") or {}

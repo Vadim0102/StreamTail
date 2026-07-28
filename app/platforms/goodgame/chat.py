@@ -328,6 +328,7 @@ class GoodGameChatClient:
             return
 
         if msg_type in ("message", "welcome_data", "channel_history"):
+            is_history_msg = msg_type in ("welcome_data", "channel_history")
             messages = []
             if msg_type in ("welcome_data", "channel_history"):
                 messages = msg_data.get("messages", [])
@@ -403,7 +404,8 @@ class GoodGameChatClient:
                     platform="goodgame",
                     author=author,
                     text=text,
-                    timestamp=timestamp
+                    timestamp=timestamp,
+                    is_history=is_history_msg
                 )
 
                 bus.emit("chat.message_received", chat_msg.to_dict())

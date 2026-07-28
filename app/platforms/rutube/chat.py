@@ -129,7 +129,7 @@ class RutubeChatClient:
                     data = resp.json()
                     self._last_timestamp = str(data.get("timestamp") or "0")
                     results = data.get("results", []) or []
-                    self._process_results(results)
+                    self._process_results(results, is_history=True)
         except Exception as e:
             logger.debug(f"RUTUBE Chat: ошибка выгрузки истории чата: {e!r}")
         finally:
@@ -158,7 +158,7 @@ class RutubeChatClient:
                 results = data.get("results", []) or []
                 self._process_results(results)
 
-    def _process_results(self, results: list):
+    def _process_results(self, results: list, is_history: bool = False):
         from app.core.service_container import container
         bus = container.get("event_bus")
         if not bus:
@@ -218,7 +218,8 @@ class RutubeChatClient:
                 platform="rutube",
                 author=author,
                 text=text,
-                timestamp=timestamp
+                timestamp=timestamp,
+                is_history=is_history
             )
 
             bus.emit("chat.message_received", chat_msg.to_dict())

@@ -171,7 +171,7 @@ class TwitchIRCClient:
             if msg:
                 bus.emit("chat.message_received", msg.to_dict())
 
-    def _parse_irc_message(self, line: str, channel_login: str) -> ChatMessage | None:
+    def _parse_irc_message(self, line: str, channel_login: str, is_history: bool = False) -> ChatMessage | None:
         """Отказоустойчивый парсинг IRC-сообщений, исключающий срез первой буквы."""
         try:
             if " PRIVMSG " not in line:
@@ -250,7 +250,8 @@ class TwitchIRCClient:
                 platform="twitch",
                 author=author,
                 text=message_text,
-                timestamp=timestamp
+                timestamp=timestamp,
+                is_history=is_history
             )
         except Exception as e:
             logger.debug(f"Ошибка парсинга Twitch сообщения: {e!r}")
@@ -272,7 +273,7 @@ class TwitchIRCClient:
                         return
 
                     for raw_line in messages:
-                        msg = self._parse_irc_message(raw_line.strip(), channel_login)
+                        msg = self._parse_irc_message(raw_line.strip(), channel_login, is_history=True)
                         if msg:
                             bus.emit("chat.message_received", msg.to_dict())
         except Exception as e:

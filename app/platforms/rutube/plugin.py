@@ -17,6 +17,20 @@ class RutubePlugin(BasePlugin):
         from app.platforms.rutube.chat import RutubeChatClient
         self.chat_client = RutubeChatClient(self)
 
+    def get_icon_image(self):
+        from PIL import Image, ImageDraw
+
+        img = Image.new("RGBA", (14, 14), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+
+        draw.rounded_rectangle([1, 2, 12, 11], radius=2, fill="#111111")
+
+        draw.rectangle([4, 3, 5, 10], fill="white")
+        draw.rectangle([5, 3, 8, 5], fill="white")
+        draw.polygon([(5, 5), (9, 7), (5, 10)], fill="white")
+
+        return img
+
     @property
     def channel_id(self) -> str:
         raw = self.config.get("channel_id", "").strip()

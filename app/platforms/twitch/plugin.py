@@ -21,6 +21,24 @@ class TwitchPlugin(BasePlugin):
         # параллельно — без лока каждый из них независимо шлёт свой refresh-запрос.
         self._token_refresh_lock = asyncio.Lock()
 
+    def get_icon_image(self):
+        from PIL import Image, ImageDraw
+
+        img = Image.new("RGBA", (14, 14), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+
+        draw.polygon([
+            (2, 1), (11, 1), (11, 8),
+            (9, 10), (7, 10), (5, 12),
+            (5, 10), (2, 10)
+        ], fill="#9146FF")
+
+        draw.rectangle([4, 3, 9, 7], fill="white")
+        draw.rectangle([5, 4, 5, 6], fill="#9146FF")
+        draw.rectangle([8, 4, 8, 6], fill="#9146FF")
+
+        return img
+
     @property
     def token_data(self):
         return get_token("twitch") or {}

@@ -14,7 +14,7 @@ class OBSDockWindow(tk.Toplevel):
         self.app_core = app_core
         self.gui = gui
         self.title("Live Monitor")
-        self.geometry("260x260")
+        self.geometry("270x260")
         self.attributes("-topmost", True)
         self.resizable(True, True)
 
@@ -77,7 +77,14 @@ class OBSDockWindow(tk.Toplevel):
                 row.pack(fill="x", pady=2)
 
                 indicator = tk.Frame(row, bg=brand["accent"], width=4)
-                indicator.pack(side="left", fill="y", padx=(0, 8))
+                indicator.pack(side="left", fill="y", padx=(0, 6))
+
+                # Иконка платформы напрямую из плагина
+                p_photo = plugin.get_icon_photo() if hasattr(plugin, "get_icon_photo") else None
+                if p_photo:
+                    lbl_icon = tk.Label(row, image=p_photo, bg=self.colors["field_bg"])
+                    lbl_icon.image = p_photo
+                    lbl_icon.pack(side="left", padx=(0, 6))
 
                 lbl_name = tk.Label(
                     row,

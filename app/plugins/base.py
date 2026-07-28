@@ -1,15 +1,36 @@
-# app/plugins/base.py
 from abc import ABC, abstractmethod
 from typing import Dict, Any
+from PIL import Image, ImageDraw, ImageTk
 
 class BasePlugin(ABC):
     def __init__(self, config: dict = None):
         self.enabled = False
         self.config = config or {}
         self.name = self.__class__.__name__.replace("Plugin", "")
+        self._cached_photo_icon = None
 
     def enable(self):
         self.enabled = True
+
+    def get_icon_image(self) -> Image.Image:
+        """Возвращает PIL Image иконки платформы (14x14 px). Переопределяется плагинами."""
+        img = Image.new("RGBA", (14, 14), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle([0, 1, 13, 12], radius=3, fill="#89b4fa")
+        return img
+
+    def get_icon_photo(self) -> ImageTk.PhotoImage | None:
+        """Безопасно возвращает ImageTk.PhotoImage для Tkinter."""
+        cached = getattr(self, "_cached_photo_icon", None)
+        if cached is None:
+            try:
+                img = self.get_icon_image()
+                if img:
+                    cached = ImageTk.PhotoImage(img)
+                    self._cached_photo_icon = cached
+            except Exception:
+                return None
+        return cached
 
     @abstractmethod
     async def get_status(self) -> Dict[str, Any]:

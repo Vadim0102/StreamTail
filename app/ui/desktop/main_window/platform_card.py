@@ -7,7 +7,7 @@ from app.utils.logger import logger
 from app.ui.desktop.main_window.theme import BRAND_COLORS
 
 
-class PlatformCard(tk.LabelFrame):
+class PlatformCard(tk.Frame):
     def __init__(self, parent, platform: str, app_core, *args, **kwargs):
         self.platform = platform
         self.app_core = app_core
@@ -19,24 +19,41 @@ class PlatformCard(tk.LabelFrame):
 
         self.brand = BRAND_COLORS[theme_type].get(platform.lower(), BRAND_COLORS[theme_type]["twitch"])
 
+        # Базовый контейнер карточки с аккуратной цветной рамкой
         super().__init__(
             parent,
-            text=f"  {platform.upper()}  ",
-            font=("Segoe UI", 10, "bold"),
             bg=self.brand["bg"],
-            fg=self.brand["accent"],
-            relief=tk.SOLID,
+            highlightbackground=self.brand["accent"],
+            highlightcolor=self.brand["accent"],
+            highlightthickness=1,
             bd=0,
-            padx=12,
+            padx=14,
             pady=12,
             *args, **kwargs
         )
-        self.configure(
-            highlightbackground=self.brand["accent"],
-            highlightcolor=self.brand["accent"],
-            highlightthickness=1
-        )
 
+        # 1. Внутренняя шапка карточки (Иконка + Название платформы)
+        self.header_frame = tk.Frame(self, bg=self.brand["bg"])
+        self.header_frame.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+
+        plugin = self.app_core.plugin_manager.get(platform)
+        p_photo = plugin.get_icon_photo() if (plugin and hasattr(plugin, "get_icon_photo")) else None
+
+        if p_photo:
+            self.lbl_icon = tk.Label(self.header_frame, image=p_photo, bg=self.brand["bg"])
+            self.lbl_icon.image = p_photo
+            self.lbl_icon.pack(side="left", padx=(0, 6))
+
+        self.lbl_title = tk.Label(
+            self.header_frame,
+            text=platform.upper(),
+            font=("Segoe UI", 11, "bold"),
+            bg=self.brand["bg"],
+            fg=self.brand["accent"]
+        )
+        self.lbl_title.pack(side="left")
+
+        # 2. Статус трансляции
         self.lbl_status = tk.Label(
             self,
             text="Ожидание...",
@@ -44,8 +61,9 @@ class PlatformCard(tk.LabelFrame):
             bg=self.brand["bg"],
             fg=colors["fg"]
         )
-        self.lbl_status.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 5))
+        self.lbl_status.grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 4))
 
+        # 3. Количество зрителей
         self.lbl_viewers = tk.Label(
             self,
             text="👁 Зрители: —",
@@ -53,19 +71,20 @@ class PlatformCard(tk.LabelFrame):
             bg=self.brand["bg"],
             fg=colors["fg"]
         )
-        self.lbl_viewers.grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 15))
+        self.lbl_viewers.grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 12))
 
+        # 4. Поля Название и Категория
         tk.Label(
             self,
             text="Название:",
             font=("Segoe UI", 9),
             bg=self.brand["bg"],
             fg=colors["fg"]
-        ).grid(row=2, column=0, sticky="w")
+        ).grid(row=3, column=0, sticky="w")
 
         self.title_var = tk.StringVar()
         self.entry_title = ttk.Entry(self, textvariable=self.title_var, width=28)
-        self.entry_title.grid(row=2, column=1, sticky="ew", padx=5, pady=2)
+        self.entry_title.grid(row=3, column=1, sticky="ew", padx=5, pady=2)
 
         tk.Label(
             self,
@@ -73,7 +92,7 @@ class PlatformCard(tk.LabelFrame):
             font=("Segoe UI", 9),
             bg=self.brand["bg"],
             fg=colors["fg"]
-        ).grid(row=3, column=0, sticky="w")
+        ).grid(row=4, column=0, sticky="w")
 
         self.game_var = tk.StringVar()
         self.combo_game = ttk.Combobox(
@@ -82,10 +101,11 @@ class PlatformCard(tk.LabelFrame):
             values=self.app_core.game_service.get_favorites(),
             width=26,
         )
-        self.combo_game.grid(row=3, column=1, sticky="ew", padx=5, pady=2)
+        self.combo_game.grid(row=4, column=1, sticky="ew", padx=5, pady=2)
 
+        # 5. Кнопки управления
         self.apply_frame = tk.Frame(self, bg=self.brand["bg"])
-        self.apply_frame.grid(row=4, column=0, columnspan=2, pady=(15, 0), sticky="ew")
+        self.apply_frame.grid(row=5, column=0, columnspan=2, pady=(14, 0), sticky="ew")
 
         self.btn_publish = ttk.Button(
             self.apply_frame, text="📢 Опубликовать", command=self.on_publish
@@ -135,7 +155,6 @@ class PlatformCard(tk.LabelFrame):
 
         self.lbl_status.config(text=status_text, foreground=color)
 
-        # Вывод просмотров + Лайков и Дизлайков (👍 / 👎) только при активном эфире
         if is_live:
             viewers_text = f"👁 Зрители: {data.get('viewers', 0)}"
             if "likes" in data or "dislikes" in data:
@@ -312,8 +331,6 @@ class PlatformCard(tk.LabelFrame):
                 idx = sel[0]
                 if idx < len(broadcasts):
                     selected = broadcasts[idx]
-
-                    config = self.app_core.config
 
                     if self.platform.lower() == "youtube":
                         from app.auth.token_store import get_token, set_token

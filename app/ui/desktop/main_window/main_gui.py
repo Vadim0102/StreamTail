@@ -31,7 +31,7 @@ class StreamTailGUI(ChatPanelMixin):
 
         self.root = tk.Tk()
         self.root.title(f"StreamTail v{__version__} — Stream Manager")
-        self.root.geometry("1000x690")
+        self.root.geometry("1000x720")
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close_window)
 

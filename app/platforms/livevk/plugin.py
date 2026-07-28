@@ -12,10 +12,25 @@ class LiveVKPlugin(BasePlugin):
         super().__init__(config)
         self.api_base = "https://api.live.vkvideo.ru/v1"
         self._last_real_id = None
+        self._sent_messages_cache = []  # Кэш строк для дедупликации собственных сообщений
 
         # Инициализация асинхронного Centrifugo чат-клиента
         from app.platforms.livevk.chat import LiveVKChatClient
         self.chat_client = LiveVKChatClient(self)
+
+    def get_icon_image(self):
+        from PIL import Image, ImageDraw
+
+        img = Image.new("RGBA", (14, 14), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+
+        draw.ellipse([1, 1, 12, 12], fill="#0077FF")
+
+        draw.polygon([(5, 4), (10, 7), (5, 10)], fill="white")
+
+        draw.arc([0, 0, 13, 13], 300, 60, fill="#00FF88", width=2)
+
+        return img
 
     @property
     def token_data(self):
@@ -46,7 +61,6 @@ class LiveVKPlugin(BasePlugin):
 
     @property
     def client_id(self):
-        """Возвращает Client ID, автоматически извлекая его из кук или LocalStorage."""
         config_token = self.config.get("token", "").strip()
 
         if token_parser.is_cookie_format(config_token):
@@ -72,7 +86,6 @@ class LiveVKPlugin(BasePlugin):
 
     @property
     def owner_id(self) -> str:
-        """Нормализует Owner ID и приводит к нижнему регистру во избежание 404 ошибок [1]."""
         raw = self.config.get("owner_id", "").strip()
         if not raw:
             return ""
@@ -89,8 +102,6 @@ class LiveVKPlugin(BasePlugin):
         if active_client_id:
             headers["X-From-Id"] = active_client_id
         return headers
-
-    # ── Чтение статуса ────────────────────────────────────────────────────────
 
     async def get_status(self):
         status = {
@@ -130,8 +141,6 @@ class LiveVKPlugin(BasePlugin):
             logger.error(f"Ошибка статуса VK: {e!r}")
 
         return status
-
-    # ── Вспомогательный метод обновления ──
 
     async def _update_stream_info(self, title: str = None, category_id: str = None) -> str:
         current_title = ""
@@ -173,8 +182,6 @@ class LiveVKPlugin(BasePlugin):
                 return "VK Live: Данные трансляции успешно сохранены"
             return f"VK Ошибка ({resp.status_code}): {resp.text}"
 
-    # ── Запись ────────────────────────────────────────────────────────────────
-
     async def set_title(self, title: str) -> str:
         if not self.token:
             return "VK Live: Нет токена авторизации. Скопируйте куки или Local Storage VK!"
@@ -215,8 +222,6 @@ class LiveVKPlugin(BasePlugin):
             pass
         return None
 
-    # ── Публикация трансляции (Сделать публичной) ───────────────────────────
-
     async def publish_stream(self) -> str:
         if not self.token:
             return "VK Live: Нет токена авторизации"
@@ -238,8 +243,6 @@ class LiveVKPlugin(BasePlugin):
         except Exception as e:
             return f"VK Live Исключение при публикации: {e!r}"
 
-    # ── Методы чата ──
-
     async def start_chat_listener(self):
         await self.chat_client.start()
 
@@ -247,35 +250,43 @@ class LiveVKPlugin(BasePlugin):
         await self.chat_client.stop()
 
     async def _fetch_user_login(self) -> str:
-        """Асинхронно получает и кэширует отображаемый никнейм стримера для локального эха."""
+        """Получает и кэширует отображаемый никнейм стримера для локального эха."""
         cached_name = self.token_data.get("broadcaster_name")
         if cached_name:
             return cached_name
 
         try:
             async with http_client.create_client(timeout=10.0) as client:
-                url = f"https://api.live.vkvideo.ru/v8/channel/{self.owner_id}/smile_sets"
-                resp = await client.get(url, headers=self.headers)
+                url = f"{self.api_base}/blog/{self.owner_id}/public_video_stream"
+                resp = await client.get(url)
                 if resp.status_code == 200:
                     data = resp.json()
-                    nick = data.get("channel", {}).get("nick") or data.get("channel", {}).get("owner", {}).get(
-                        "displayName")
-                    if nick:
+                    author_nick = (
+                        data.get("author", {}).get("displayName") or
+                        data.get("author", {}).get("nick") or
+                        data.get("channel", {}).get("title")
+                    )
+                    if author_nick:
                         tdata = self.token_data
-                        tdata["broadcaster_name"] = nick
+                        tdata["broadcaster_name"] = author_nick
                         set_token("livevk", tdata)
-                        return nick
+                        return author_nick
         except Exception:
             pass
 
         return self.owner_id
 
     async def send_chat_message(self, text: str, reply_parent_msg_id: str = None) -> bool:
-        """Отправляет текстовое сообщение в чат VK Video Live, формируя Draft.js блоки."""
+        """Отправляет текстовое сообщение в чат VK Video Live."""
         if not self.token:
             return False
 
         try:
+            # Запоминаем строку в кэш отправленных сообщений для искючения дубликата из сокета
+            self._sent_messages_cache.append(text)
+            if len(self._sent_messages_cache) > 20:
+                self._sent_messages_cache.pop(0)
+
             payload_text = json.dumps([text, "unstyled", []], ensure_ascii=False)
             blocks = [
                 {
@@ -324,11 +335,3 @@ class LiveVKPlugin(BasePlugin):
                     "new_id": self._last_real_id
                 })
             self._last_real_id = None
-
-    async def ban_chat_user(self, user_id: str, reason: str = "", duration: int = None) -> bool:
-        """Реализация интерфейса блокировки/таймаута пользователя для ChatService."""
-        if not self.token:
-            return False
-        if duration:
-            return await self.chat_client.mute_user(user_id, duration_seconds=duration, reason=reason)
-        return await self.chat_client.ban_user(user_id, reason=reason)
