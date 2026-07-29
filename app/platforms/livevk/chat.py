@@ -63,7 +63,7 @@ class LiveVKChatClient:
                 ssl_context = ssl.create_default_context()
 
                 headers = {
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
                     "Origin": "https://live.vkvideo.ru"
                 }
 
@@ -115,18 +115,33 @@ class LiveVKChatClient:
                 self._ws = None
 
     async def _get_chat_connection_info(self, owner_id: str) -> tuple[str, str, str]:
-        """Получает параметры подключения к чату из API VK Live."""
+        """Получает параметры подключения к чату из публичного API VK Live."""
         try:
             async with http_client.create_client(timeout=10.0) as client:
                 url = f"https://api.live.vkvideo.ru/v1/blog/{owner_id}/public_video_stream"
-                resp = await client.get(url, headers=self.plugin.headers)
+                resp = await client.get(url, headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+                })
                 if resp.status_code == 200:
                     data = resp.json()
-                    chat_channel = data.get("chatChannel") or data.get("channel", {}).get("chatChannel")
-                    ws_url = data.get("webSocketUrl") or "wss://pubsub.live.vkvideo.ru/connection/websocket"
-                    token_val = data.get("chatToken") or ""
+                    chat_channel = (
+                        data.get("chatChannel") or
+                        data.get("chat", {}).get("channel") or
+                        data.get("channel", {}).get("chatChannel") or
+                        data.get("public_video_stream", {}).get("chatChannel")
+                    )
+                    ws_url = (
+                        data.get("webSocketUrl") or
+                        data.get("chat", {}).get("webSocketUrl") or
+                        "wss://pubsub.live.vkvideo.ru/connection/websocket"
+                    )
+                    token_val = data.get("chatToken") or data.get("chat", {}).get("token") or ""
 
-                    author_nick = data.get("author", {}).get("displayName") or data.get("author", {}).get("nick")
+                    author_nick = (
+                        data.get("author", {}).get("displayName") or
+                        data.get("author", {}).get("nick") or
+                        data.get("channel", {}).get("title")
+                    )
                     if author_nick:
                         tdata = self.plugin.token_data
                         tdata["broadcaster_name"] = author_nick
@@ -134,9 +149,12 @@ class LiveVKChatClient:
                         set_token("livevk", tdata)
 
                     if chat_channel:
+                        logger.info(f"VK Live Chat: успешно получен чат-канал {chat_channel} для {owner_id}")
                         return ws_url, chat_channel, token_val
+                else:
+                    logger.warning(f"VK Live Chat: API ответил HTTP {resp.status_code} для канала {owner_id}")
         except Exception as e:
-            logger.debug(f"VK Live Chat: ошибка получения параметров чата: {e!r}")
+            logger.error(f"VK Live Chat: ошибка получения параметров чата для {owner_id}: {e!r}")
         return "", "", ""
 
     async def _send_connect_and_subscribe(self, ws, channel_id: str, token_val: str):
@@ -156,24 +174,42 @@ class LiveVKChatClient:
         await ws.send(json.dumps(sub_req))
 
     def _handle_ws_message(self, data: dict):
-        pub_data = None
-
-        if "push" in data and "pub" in data["push"]:
-            pub_data = data["push"]["pub"].get("data")
-        elif "result" in data and "pub" in data["result"]:
-            pub_data = data["result"]["pub"].get("data")
-
-        if not pub_data or not isinstance(pub_data, dict):
+        if not data or data == {}:
+            if self._ws:
+                asyncio.create_task(self._ws.send("{}"))
             return
 
-        msg_type = pub_data.get("type")
-        payload = pub_data.get("data") or {}
+        pubs = []
 
-        if msg_type == "message" and isinstance(payload, dict):
-            self._process_chat_message(payload)
+        if "push" in data and "pub" in data["push"]:
+            p = data["push"]["pub"].get("data")
+            if p:
+                pubs.append(p)
+        elif "result" in data:
+            res = data["result"]
+            if "pub" in res and "data" in res["pub"]:
+                p = res["pub"].get("data")
+                if p:
+                    pubs.append(p)
+            if "publications" in res and isinstance(res["publications"], list):
+                for pub_item in res["publications"]:
+                    p = pub_item.get("data")
+                    if p:
+                        pubs.append(p)
+
+        for pub_data in pubs:
+            if not isinstance(pub_data, dict):
+                continue
+
+            msg_type = pub_data.get("type")
+            payload = pub_data.get("data") or {}
+
+            if msg_type in ("message", "chat_message") and isinstance(payload, dict):
+                self._process_chat_message(payload)
+            elif isinstance(pub_data, dict) and ("author" in pub_data or "user" in pub_data) and "data" in pub_data:
+                self._process_chat_message(pub_data)
 
     def _extract_text(self, data_list) -> str:
-        """Извлекает тексты из блоков формата Draft.js VK Live."""
         if isinstance(data_list, str):
             return data_list.strip()
 
@@ -234,9 +270,6 @@ class LiveVKChatClient:
             if user_id.lower() == self.plugin.owner_id.lower() or user_name.lower() == self.plugin.owner_id.lower():
                 is_owner = True
 
-        # УСТРАНЕНИЕ ДУБЛИКАТА:
-        # Если автор — стример И этот текст содержится в кэше недавно отправленных сообщений StreamTail,
-        # отбрасываем повтор из сокета, так как локальное эхо уже отобразило его.
         if is_owner and text in self.plugin._sent_messages_cache:
             self.plugin._sent_messages_cache.remove(text)
             logger.debug(f"VK Live Chat: Отфильтровано собственное дублирующее сообщение: '{text}'")

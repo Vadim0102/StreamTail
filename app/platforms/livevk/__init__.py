@@ -1,3 +1,3 @@
-from app.platforms.rutube.plugin import RutubePlugin
+from app.platforms.livevk.plugin import LiveVKPlugin
 
-__all__ = ["RutubePlugin"]
+__all__ = ["LiveVKPlugin"]

@@ -2,6 +2,7 @@ import asyncio
 import json
 import ssl
 import time
+from collections import OrderedDict
 import websockets
 from app.core.schemas import ChatMessage, ChatAuthor
 from app.utils import http_client
@@ -9,8 +10,6 @@ from app.utils.logger import logger
 
 
 class GoodGameChatClient:
-    """Асинхронный клиент чата GoodGame (WebSocket Chat2 Protocol на базе OAuth2)."""
-
     def __init__(self, plugin):
         self.plugin = plugin
         self._task = None
@@ -21,7 +20,8 @@ class GoodGameChatClient:
         self._user_id = None
         self._chat_token = None
         self._is_authenticated = False
-        self._processed_msg_ids = set()
+        self._processed_msg_ids = OrderedDict()
+        self._max_processed_ids = 1000
 
     async def start(self):
         if self._running:
@@ -51,8 +51,21 @@ class GoodGameChatClient:
         logger.info("GoodGame Chat: WebSocket-слушатель остановлен.")
 
     async def _resolve_channel_and_user_id(self):
-        """Запрашивает ID канала (стрима), user_id и логин с сервера GoodGame по OAuth токену."""
-        if self.plugin.token:
+        slug = self.plugin.channel_slug
+        if slug:
+            try:
+                async with http_client.create_client(timeout=10.0) as client:
+                    url = f"https://goodgame.ru/api/4/users/{slug}/stream"
+                    resp = await client.get(url)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        sid = data.get("id") or data.get("stream_id")
+                        if sid:
+                            self._channel_id = str(sid)
+            except Exception as e:
+                logger.debug(f"GoodGame Chat: Ошибка получения channel_id для {slug}: {e!r}")
+
+        if self.plugin.token and not self._user_id:
             try:
                 async with http_client.create_client(timeout=10.0) as client:
                     resp = await client.get("https://goodgame.ru/api/4/user", headers=self.plugin.headers)
@@ -66,10 +79,10 @@ class GoodGameChatClient:
                         if c_tok:
                             self._chat_token = c_tok
 
-                        sid = data.get("stream_id") or data.get("stream", {}).get("id") or data.get("channel", {}).get(
-                            "id")
-                        if sid:
-                            self._channel_id = str(sid)
+                        if not self._channel_id:
+                            sid = data.get("stream_id") or data.get("stream", {}).get("id") or data.get("channel", {}).get("id")
+                            if sid:
+                                self._channel_id = str(sid)
 
                         uname = data.get("username") or data.get("name")
                         if uname:
@@ -77,17 +90,9 @@ class GoodGameChatClient:
             except Exception as e:
                 logger.debug(f"GoodGame Chat: Ошибка получения профиля пользователя: {e!r}")
 
-        if not self._channel_id:
-            try:
-                async with http_client.create_client(timeout=10.0) as client:
-                    self._channel_id = await self.plugin._get_stream_id(client)
-            except Exception as e:
-                logger.debug(f"GoodGame Chat: Ошибка получения channel_id: {e!r}")
-
         return self._channel_id
 
     async def _attempt_reauth(self) -> bool:
-        """Динамическая авторизация сокета на лету с использованием OAuth2 токена."""
         if not self._ws or not self.plugin.token:
             return False
 
@@ -119,7 +124,6 @@ class GoodGameChatClient:
         return self._is_authenticated
 
     async def send_message(self, text: str, reply_parent_msg_id: str = None) -> bool:
-        """Отправляет сообщение в чат GoodGame."""
         if not self._ws or not self._running:
             logger.warning("GoodGame Chat: Сокет-соединение не установлено.")
             return False
@@ -158,7 +162,6 @@ class GoodGameChatClient:
             await self._ws.send(json.dumps(payload, ensure_ascii=False))
             self.plugin._last_real_id = f"gg_{int(time.time() * 1000)}"
 
-            # Сохраняем строку в кэш отправленных сообщений для исключения эхо-дублей
             self.plugin._sent_messages_cache.append(text)
             if len(self.plugin._sent_messages_cache) > 20:
                 self.plugin._sent_messages_cache.pop(0)
@@ -191,7 +194,6 @@ class GoodGameChatClient:
         channel_param = int(channel_id) if str(channel_id).isdigit() else str(channel_id)
         effective_token = self._chat_token or self.plugin.token
 
-        # 1. Авторизация
         if self._user_id and effective_token:
             auth_msg = {
                 "type": "auth",
@@ -203,7 +205,6 @@ class GoodGameChatClient:
             await self._ws.send(json.dumps(auth_msg))
             await asyncio.sleep(0.2)
 
-        # 2. Вход в канал
         join_msg = {
             "type": "join",
             "data": {
@@ -214,7 +215,6 @@ class GoodGameChatClient:
         await self._ws.send(json.dumps(join_msg))
         await asyncio.sleep(0.2)
 
-        # 3. Запрос истории чата
         history_msg = {
             "type": "get_channel_history",
             "data": {
@@ -302,7 +302,7 @@ class GoodGameChatClient:
         msg_data = data.get("data") or {}
 
         if msg_type == "welcome":
-            logger.info("GoodGame Chat: Соединение установлено (welcome).")
+            logger.info("GoodGame Chat: Сосоединение установлено (welcome).")
             asyncio.create_task(self._send_initial_commands())
             return
 
@@ -358,19 +358,20 @@ class GoodGameChatClient:
 
                 is_owner = (user_id and str(self._user_id) and user_id == str(self._user_id)) or (user_rights >= 40)
 
-                # Фильтрация дублирующего эха собственного отправленного сообщения
                 if is_owner and text in self.plugin._sent_messages_cache:
                     self.plugin._sent_messages_cache.remove(text)
                     logger.debug(f"GoodGame Chat: Отфильтровано собственное дублирующее сообщение: '{text}'")
                     continue
 
                 msg_id = str(m.get("message_id") or m.get("id") or f"gg_{int(time.time() * 1000)}")
+
+                # Безопасная дедупликация через FIFO-очередь OrderedDict
                 if msg_id in self._processed_msg_ids:
                     continue
 
-                self._processed_msg_ids.add(msg_id)
-                if len(self._processed_msg_ids) > 1000:
-                    self._processed_msg_ids.clear()
+                self._processed_msg_ids[msg_id] = True
+                if len(self._processed_msg_ids) > self._max_processed_ids:
+                    self._processed_msg_ids.popitem(last=False)
 
                 is_mod = is_owner or (user_rights >= 20)
 

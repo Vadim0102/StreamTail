@@ -30,7 +30,7 @@ class StreamTailGUI(ChatPanelMixin):
         self._loop = asyncio.get_event_loop()
 
         self.root = tk.Tk()
-        self.root.title(f"StreamTail v{__version__} — Stream Manager")
+        self.update_window_title()
         self.root.geometry("1000x720")
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close_window)
@@ -43,6 +43,15 @@ class StreamTailGUI(ChatPanelMixin):
 
         self.tray_icon = None
         self.obs_dock = None
+
+    def update_window_title(self):
+        """Обновляет заголовок окна с отображением активного профиля."""
+        from app.utils import profile_manager
+        active_prof = profile_manager.get_active_profile_name()
+        if active_prof and active_prof.lower() != "default":
+            self.root.title(f"StreamTail v{__version__} — Stream Manager [{active_prof}]")
+        else:
+            self.root.title(f"StreamTail v{__version__} — Stream Manager")
 
     def _set_theme(self):
         from app.utils import theme_manager
@@ -117,7 +126,6 @@ class StreamTailGUI(ChatPanelMixin):
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10, 0))
 
-        # 1. Дашборд
         self.tab_dashboard = ttk.Frame(self.notebook, padding=10)
         self.notebook.add(self.tab_dashboard, text=" 📺  Дашборд ")
 
@@ -154,16 +162,13 @@ class StreamTailGUI(ChatPanelMixin):
         self.loading_label = ttk.Label(self.dash_frame, text="⏳ Загрузка...", font=("Segoe UI", 12))
         self.loading_label.pack(expand=True)
 
-        # 2. Мультичат
         self.tab_chat = ttk.Frame(self.notebook, padding=10)
         self.notebook.add(self.tab_chat, text=" 💬  Мультичат ")
         self._build_chat_tab()
 
-        # 3. Настройки (с подкатегориями внутри)
         self.tab_settings = SettingsTab(self.notebook, self.app_core)
         self.notebook.add(self.tab_settings, text=" ⚙️  Настройки ")
 
-        # 4. Лог событий
         self.tab_log = ttk.Frame(self.notebook, padding=10)
         self.notebook.add(self.tab_log, text=" 📋  Лог событий ")
         self.log_panel = EventLogPanel(self.tab_log)

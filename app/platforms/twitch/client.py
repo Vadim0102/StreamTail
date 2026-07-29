@@ -24,37 +24,53 @@ class TwitchHelixClient:
 
     async def fetch_status(self) -> dict:
         status = {"is_live": False, "viewers": 0, "title": "", "game": ""}
-        if not self.plugin.token or not self.plugin.broadcaster_id:
+
+        target_slug = self.plugin.channel_slug
+        if not target_slug and self.plugin.broadcaster_id:
+            target_slug = await self.plugin._fetch_user_login()
+
+        if not target_slug:
             return status
 
-        await self.plugin._ensure_token_valid()
+        if self.plugin.token:
+            await self.plugin._ensure_token_valid()
 
-        # Ошибки таймаута намеренно не отлавливаются здесь, чтобы планировщик сохранял последнее стабильное состояние GUI
-        async with http_client.create_client(timeout=20.0) as client:
-            url = f"https://api.twitch.tv/helix/streams?user_id={self.plugin.broadcaster_id}"
-            resp = await client.get(url, headers=self.headers)
-            resp.raise_for_status()
-            data = resp.json()
+        try:
+            async with http_client.create_client(timeout=15.0) as client:
+                headers = self.headers if self.plugin.token else {}
+                url = f"https://api.twitch.tv/helix/streams?user_login={target_slug}"
+                resp = await client.get(url, headers=headers)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if data.get("data"):
+                        stream = data["data"][0]
+                        status.update({
+                            "is_live": True,
+                            "viewers": stream.get("viewer_count", 0),
+                            "title": stream.get("title", ""),
+                            "game": stream.get("game_name", "")
+                        })
+                        return status
 
-            if data.get("data"):
-                stream = data["data"][0]
-                status.update({
-                    "is_live": True,
-                    "viewers": stream.get("viewer_count", 0),
-                    "title": stream.get("title", ""),
-                    "game": stream.get("game_name", "")
-                })
-            else:
-                url_ch = f"https://api.twitch.tv/helix/channels?broadcaster_id={self.plugin.broadcaster_id}"
-                resp_ch = await client.get(url_ch, headers=self.headers)
-                resp_ch.raise_for_status()
-                ch_data = resp_ch.json()
-                if ch_data.get("data"):
-                    ch = ch_data["data"][0]
-                    status.update({
-                        "title": ch.get("title", ""),
-                        "game": ch.get("game_name", "")
-                    })
+                url_user = f"https://api.twitch.tv/helix/users?login={target_slug}"
+                resp_user = await client.get(url_user, headers=headers)
+                if resp_user.status_code == 200:
+                    u_data = resp_user.json().get("data", [])
+                    if u_data:
+                        uid = u_data[0]["id"]
+                        url_ch = f"https://api.twitch.tv/helix/channels?broadcaster_id={uid}"
+                        resp_ch = await client.get(url_ch, headers=headers)
+                        if resp_ch.status_code == 200:
+                            ch_data = resp_ch.json().get("data", [])
+                            if ch_data:
+                                ch = ch_data[0]
+                                status.update({
+                                    "title": ch.get("title", ""),
+                                    "game": ch.get("game_name", "")
+                                })
+        except Exception as e:
+            logger.debug(f"Twitch Client: ошибка чтения статуса {target_slug}: {e!r}")
+
         return status
 
     async def update_title(self, title: str) -> str:

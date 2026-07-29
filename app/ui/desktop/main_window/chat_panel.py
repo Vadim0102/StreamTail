@@ -12,7 +12,23 @@ from app.utils.icon_manager import get_badge_icon_photo
 
 
 class ChatPanelMixin:
-    """Примесь логики Мультичата с вызовом встроенных иконок из плагинов платформ."""
+    """Примесь логики Мультичата с возможностью селективной или полной очистки."""
+
+    def clear_platform_chat(self, platform: str):
+        """Очищает сообщения только указанной платформы и перерисовывает оставшийся чат."""
+        platform = platform.lower()
+        self.visible_messages = [
+            m for m in self.visible_messages if m.get("platform", "").lower() != platform
+        ]
+        self._redraw_all_messages()
+
+    def clear_all_chat(self):
+        """Очищает весь мультичат полностью."""
+        self.visible_messages.clear()
+        if hasattr(self, "chat_text") and self.chat_text.winfo_exists():
+            self.chat_text.config(state=tk.NORMAL)
+            self.chat_text.delete("1.0", tk.END)
+            self.chat_text.config(state=tk.DISABLED)
 
     def _build_chat_tab(self):
         frame = self.tab_chat
@@ -266,10 +282,8 @@ class ChatPanelMixin:
 
         start_index = self.chat_text.index("end-1c")
 
-        # 1. Время отправки
         self.chat_text.insert(tk.END, f"[{ts}] ", "time")
 
-        # 2. ИКОНКА ПЛАТФОРМЫ (Безопасное извлечение с фолбэком)
         p_photo = None
         plugin = self.app_core.plugin_manager.get(platform)
         if plugin and hasattr(plugin, "get_icon_photo"):
@@ -284,7 +298,6 @@ class ChatPanelMixin:
         else:
             self.chat_text.insert(tk.END, f"[{platform.upper()}] ", "platform_tag")
 
-        # 3. ИКОНКИ РОЛЕЙ (Корона 👑, Щит 🛡️, Звезда ⭐)
         if badges:
             for b_key in badges:
                 try:
@@ -295,7 +308,6 @@ class ChatPanelMixin:
                 except Exception:
                     pass
 
-        # 4. Имя автора
         name_tag = "other_name"
         if platform == "twitch":
             name_tag = "twitch_name"
@@ -310,7 +322,6 @@ class ChatPanelMixin:
 
         self.chat_text.insert(tk.END, f"{author}: ", name_tag)
 
-        # 5. Текст сообщения + Ссылки
         url_pattern = re.compile(r'https?://[^\s<>"]+', re.IGNORECASE)
         last_pos = 0
 

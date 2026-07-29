@@ -1,13 +1,15 @@
 import sys
 import subprocess
 import uuid
-import hashlib
-import hmac
 import os
 import base64
+from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 
 def get_hardware_id() -> str:
+    """Возвращает уникальный идентификатор оборудования (Hardware ID)."""
     hw_id = ""
     try:
         if sys.platform == "win32":
@@ -57,7 +59,7 @@ def get_hardware_id() -> str:
         else:  # Linux
             for path in ["/sys/class/dmi/id/product_uuid", "/etc/machine-id", "/var/lib/dbus/machine-id"]:
                 try:
-                    with open(path, "r") as f:
+                    with open(path, "r", encoding="utf-8") as f:
                         hw_id = f.read().strip()
                         if hw_id:
                             break
@@ -66,7 +68,6 @@ def get_hardware_id() -> str:
     except Exception:
         pass
 
-    # Безопасный файловый фолбек: предотвращает генерацию случайных MAC-адресов при каждом перезапуске
     invalid_ids = ("FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF", "00000000-0000-0000-0000-000000000000")
     if not hw_id or hw_id.upper() in invalid_ids:
         from app.utils.paths import get_app_data_dir
@@ -88,59 +89,36 @@ def get_hardware_id() -> str:
     return hw_id
 
 
-def _get_derived_keys() -> tuple[bytes, bytes]:
-    base_key = hashlib.sha256(get_hardware_id().encode("utf-8")).digest()
-    enc_key = hashlib.sha256(base_key + b"encryption-key-salt-v1").digest()
-    mac_key = hashlib.sha256(base_key + b"hmac-key-salt-v1").digest()
-    return enc_key, mac_key
+def _get_fernet_cipher() -> Fernet:
+    """Генерирует криптографический Fernet-ключ из Hardware ID с помощью PBKDF2HMAC."""
+    salt = b"StreamTail_HWID_Salt_v2_2026"
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        iterations=100000,
+    )
+    key = base64.urlsafe_b64encode(kdf.derive(get_hardware_id().encode("utf-8")))
+    return Fernet(key)
 
 
 def encrypt_text(plain_text: str) -> str:
+    """Шифрует открытый текст с помощью Fernet (AES-128-CBC + HMAC)."""
     if not plain_text:
         return ""
-
-    enc_key, mac_key = _get_derived_keys()
-    iv = os.urandom(16)
-    data = plain_text.encode("utf-8")
-
-    encrypted = bytearray()
-    keystream = hashlib.sha256(enc_key + iv).digest()
-    for i in range(len(data)):
-        if i > 0 and i % 32 == 0:
-            keystream = hashlib.sha256(enc_key + keystream).digest()
-        encrypted.append(data[i] ^ keystream[i % 32])
-
-    encrypted_bytes = bytes(encrypted)
-    signature = hmac.new(mac_key, iv + encrypted_bytes, hashlib.sha256).digest()
-    combined = iv + signature + encrypted_bytes
-    return base64.b64encode(combined).decode("utf-8")
+    try:
+        cipher = _get_fernet_cipher()
+        return cipher.encrypt(plain_text.encode("utf-8")).decode("utf-8")
+    except Exception:
+        return ""
 
 
 def decrypt_text(cipher_text: str) -> str:
+    """Расшифровывает зашифрованный текст."""
     if not cipher_text:
         return ""
     try:
-        raw = base64.b64decode(cipher_text.encode("utf-8"))
-        if len(raw) < 48:
-            return ""
-
-        iv = raw[:16]
-        signature = raw[16:48]
-        encrypted_bytes = raw[48:]
-
-        enc_key, mac_key = _get_derived_keys()
-
-        expected_signature = hmac.new(mac_key, iv + encrypted_bytes, hashlib.sha256).digest()
-        if not hmac.compare_digest(signature, expected_signature):
-            return ""
-
-        decrypted = bytearray()
-        keystream = hashlib.sha256(enc_key + iv).digest()
-        for i in range(len(encrypted_bytes)):
-            if i > 0 and i % 32 == 0:
-                keystream = hashlib.sha256(enc_key + keystream).digest()
-            decrypted.append(encrypted_bytes[i] ^ keystream[i % 32])
-
-        return decrypted.decode("utf-8")
-    except Exception:
+        cipher = _get_fernet_cipher()
+        return cipher.decrypt(cipher_text.encode("utf-8")).decode("utf-8")
+    except (InvalidToken, Exception):
         return ""

@@ -4,9 +4,10 @@ from app.utils.config import save_config
 
 class GameService:
     def __init__(self, config: dict, plugin_manager):
-        self.config = config
+        self.config = config if isinstance(config, dict) else {}
         self.plugin_manager = plugin_manager
-        self.favorites = self.config.get("favorites", {}).get("games", [])
+        fav_cfg = self.config.get("favorites")
+        self.favorites = fav_cfg.get("games", []) if isinstance(fav_cfg, dict) else []
 
     def get_favorites(self) -> list:
         return self.favorites
@@ -14,7 +15,7 @@ class GameService:
     def add_favorite(self, game_name: str):
         if game_name and game_name not in self.favorites:
             self.favorites.append(game_name)
-            if "favorites" not in self.config:
+            if "favorites" not in self.config or not isinstance(self.config.get("favorites"), dict):
                 self.config["favorites"] = {}
             self.config["favorites"]["games"] = self.favorites
             save_config(self.config)

@@ -1,4 +1,5 @@
 import datetime
+from datetime import timezone
 import mimetypes
 import os
 from app.utils import http_client
@@ -8,7 +9,7 @@ from app.utils.logger import logger
 class YouTubeApiClient:
     def __init__(self, plugin):
         self.plugin = plugin
-        self.live_chat_id = None  # Кэш идентификатора чата YouTube
+        self.live_chat_id = None
 
     @property
     def headers(self):
@@ -21,50 +22,79 @@ class YouTubeApiClient:
             "needs_publish": False, "can_stop": False
         }
 
-        async with http_client.create_client(timeout=20.0) as client:
-            url = f"https://youtube.googleapis.com/youtube/v3/liveBroadcasts?part=status,snippet&id={broadcast_id}"
-            resp = await client.get(url, headers=self.headers)
-            resp.raise_for_status()
-            data = resp.json()
+        if not broadcast_id:
+            return status
 
-            if data.get("items"):
-                item = data["items"][0]
-                lifecycle = item["status"]["lifeCycleStatus"]
-                privacy = item["status"].get("privacyStatus", "public")
+        if self.plugin.token:
+            try:
+                async with http_client.create_client(timeout=10.0) as client:
+                    url = f"https://youtube.googleapis.com/youtube/v3/liveBroadcasts?part=status,snippet&id={broadcast_id}"
+                    resp = await client.get(url, headers=self.headers)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        if data.get("items"):
+                            item = data["items"][0]
+                            lifecycle = item["status"]["lifeCycleStatus"]
+                            privacy = item["status"].get("privacyStatus", "public")
 
-                # Извлечение и кэширование liveChatId для работы чата
-                live_chat_id = item.get("snippet", {}).get("liveChatId")
-                if live_chat_id:
-                    self.live_chat_id = live_chat_id
+                            live_chat_id = item.get("snippet", {}).get("liveChatId")
+                            if live_chat_id:
+                                self.live_chat_id = live_chat_id
 
-                status["is_live"] = (lifecycle == "live")
-                status["title"] = item["snippet"]["title"]
-                status["needs_publish"] = (privacy in ("private", "unlisted"))
-                status["can_stop"] = (lifecycle == "live")
+                            status["is_live"] = (lifecycle == "live")
+                            status["title"] = item["snippet"]["title"]
+                            status["needs_publish"] = (privacy in ("private", "unlisted"))
+                            status["can_stop"] = (lifecycle == "live")
 
-                if lifecycle == "upcoming":
-                    status["custom_status"] = "🟡 НА ПОДГОТОВКЕ"
-                elif lifecycle == "live":
-                    status["custom_status"] = "🟢 В ЭФИРЕ"
-                elif lifecycle == "completed":
-                    status["custom_status"] = "🔴 ЗАВЕРШЕН"
-                else:
-                    status["custom_status"] = "🔴 ОФФЛАЙН"
+                            if lifecycle == "upcoming":
+                                status["custom_status"] = "🟡 НА ПОДГОТОВКЕ"
+                            elif lifecycle == "live":
+                                status["custom_status"] = "🟢 В ЭФИРЕ"
+                            elif lifecycle == "completed":
+                                status["custom_status"] = "🔴 ЗАВЕРШЕН"
+                            else:
+                                status["custom_status"] = "🔴 ОФФЛАЙН"
+            except Exception as e:
+                logger.debug(f"YouTube Client: ошибка запроса liveBroadcasts: {e!r}")
 
-                video_url = f"https://youtube.googleapis.com/youtube/v3/videos?part=liveStreamingDetails,snippet,statistics&id={item['id']}"
-                v_resp = await client.get(video_url, headers=self.headers)
-                v_resp.raise_for_status()
-                v_data = v_resp.json()
+        try:
+            headers = self.headers if self.plugin.token else {}
+            async with http_client.create_client(timeout=15.0) as client:
+                video_url = f"https://youtube.googleapis.com/youtube/v3/videos?part=liveStreamingDetails,snippet,statistics&id={broadcast_id}"
+                v_resp = await client.get(video_url, headers=headers)
+                if v_resp.status_code == 200:
+                    v_data = v_resp.json()
+                    if v_data.get("items"):
+                        v_item = v_data["items"][0]
+                        snippet = v_item.get("snippet", {})
+                        lsd = v_item.get("liveStreamingDetails", {})
+                        stats = v_item.get("statistics", {})
 
-                if v_data.get("items"):
-                    v_item = v_data["items"][0]
-                    lsd = v_item.get("liveStreamingDetails", {})
-                    stats = v_item.get("statistics", {})
+                        live_content = snippet.get("liveBroadcastContent", "none")
+                        is_live = (live_content == "live")
 
-                    status["viewers"] = int(lsd.get("concurrentViewers", 0))
-                    status["likes"] = int(stats.get("likeCount", 0))
-                    status["dislikes"] = int(stats.get("dislikeCount", 0))
-                    status["game"] = v_item["snippet"].get("categoryId", "")
+                        if not status["title"]:
+                            status["title"] = snippet.get("title", "")
+
+                        status["is_live"] = is_live
+                        if is_live:
+                            status["custom_status"] = "🟢 В ЭФИРЕ"
+                        elif live_content == "upcoming":
+                            status["custom_status"] = "🟡 НА ПОДГОТОВКЕ"
+                        elif not status["custom_status"]:
+                            status["custom_status"] = "🔴 ОФФЛАЙН"
+
+                        status["viewers"] = int(lsd.get("concurrentViewers", 0))
+                        status["likes"] = int(stats.get("likeCount", 0))
+                        status["dislikes"] = int(stats.get("dislikeCount", 0))
+                        status["game"] = snippet.get("categoryId", "")
+
+                        live_chat_id = lsd.get("activeLiveChatId")
+                        if live_chat_id:
+                            self.live_chat_id = live_chat_id
+        except Exception as e:
+            logger.debug(f"YouTube Client: ошибка запроса videos для {broadcast_id}: {e!r}")
+
         return status
 
     async def fetch_broadcasts(self) -> list:
@@ -159,7 +189,8 @@ class YouTubeApiClient:
             if "#shorts" not in description.lower():
                 description = f"{description}\n\n#shorts"
 
-        start_time = (datetime.datetime.utcnow() + datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # Исправлено устаревшее datetime.utcnow() на timezone-aware utc
+        start_time = (datetime.datetime.now(timezone.utc) + datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         try:
             async with http_client.create_client(timeout=20.0) as client:
@@ -303,10 +334,7 @@ class YouTubeApiClient:
         except Exception as e:
             return f"YouTube: Исключение при загрузке обложки: {e!r}"
 
-    # ── Методы для отправки и модерации сообщений ──
-    
     async def fetch_chat_history(self, broadcast_id: str) -> list:
-        """Получает последние 30 сообщений чата через официальный API один раз при запуске."""
         if not self.live_chat_id:
             try:
                 async with http_client.create_client(timeout=10.0) as client:
@@ -337,7 +365,6 @@ class YouTubeApiClient:
         return []
 
     async def send_chat_message(self, broadcast_id: str, text: str, retry_on_auth: bool = True) -> str | None:
-        """Отправляет текстовое сообщение в активный чат трансляции и возвращает его валидный ID."""
         if not self.live_chat_id:
             try:
                 async with http_client.create_client(timeout=10.0) as client:
@@ -368,10 +395,8 @@ class YouTubeApiClient:
                 }
                 resp = await client.post(url, headers=self.headers, json=payload)
 
-                # ИСПРАВЛЕНО: Автоматический перезапрос при протухании сессии токена (HTTP 401)
                 if resp.status_code == 401 and retry_on_auth:
-                    logger.info(
-                        "YouTube Client: Токен отклонен (401). Запуск принудительного обновления и повторной отправки...")
+                    logger.info("YouTube Client: Токен отклонен (401). Запуск принудительного обновления и повторной отправки...")
                     if await self.plugin._force_token_refresh():
                         return await self.send_chat_message(broadcast_id, text, retry_on_auth=False)
 
@@ -381,13 +406,10 @@ class YouTubeApiClient:
                     logger.error(f"YouTube Client: ошибка отправки сообщения (HTTP {resp.status_code}): {resp.text}")
                     return None
         except Exception as e:
-            # ИСПРАВЛЕНО: Подробное логирование исключений с трассировкой стека
-            logger.exception(
-                f"YouTube Client: критическая ошибка при отправке сообщения в liveChatId {self.live_chat_id}: {e!r}")
+            logger.exception(f"YouTube Client: критическая ошибка при отправке сообщения в liveChatId {self.live_chat_id}: {e!r}")
         return None
 
     async def resolve_scraped_id(self, scraped_id: str, cached_data: dict) -> str | None:
-        """Сопоставляет неофициальный ID скрапера с валидным API ID на лету."""
         if not self.live_chat_id:
             logger.warning("YouTube Client: liveChatId не определен, сопоставление невозможно.")
             return None
@@ -409,7 +431,6 @@ class YouTubeApiClient:
                         snippet = item.get("snippet", {})
                         author_id = snippet.get("authorChannelId")
 
-                        # Чтение текста сообщения из официального API
                         msg_text = ""
                         if "textMessageDetails" in snippet:
                             msg_text = snippet["textMessageDetails"].get("messageText", "")
@@ -418,13 +439,11 @@ class YouTubeApiClient:
 
                         msg_text_clean = msg_text.strip().lower()
 
-                        # Сравниваем по ID автора и схожести текста
                         if author_id == target_author and (
                                 msg_text_clean == target_text or target_text in msg_text_clean or msg_text_clean in target_text):
                             real_id = item.get("id")
                             if real_id:
-                                logger.info(
-                                    f"YouTube Client: Успешно сопоставили scraped ID {scraped_id} с реальным API ID {real_id}")
+                                logger.info(f"YouTube Client: Успешно сопоставили scraped ID {scraped_id} с реальным API ID {real_id}")
                                 return real_id
                 else:
                     logger.error(f"YouTube Client: ошибка сопоставления ID (HTTP {resp.status_code}): {resp.text}")
@@ -433,22 +452,18 @@ class YouTubeApiClient:
         return None
 
     async def delete_message(self, message_id: str, retry_on_auth: bool = True) -> bool:
-        """Удаляет сообщение из чата YouTube по его ID."""
         try:
             async with http_client.create_client() as client:
                 url = f"https://youtube.googleapis.com/youtube/v3/liveChat/messages?id={message_id}"
                 resp = await client.delete(url, headers=self.headers)
 
-                # ИСПРАВЛЕНО: Автоматический перезапрос при протухании сессии токена (HTTP 401)
                 if resp.status_code == 401 and retry_on_auth:
-                    logger.info(
-                        "YouTube Client: Токен отклонен (401) при удалении. Запуск обновления и повтор запроса...")
+                    logger.info("YouTube Client: Токен отклонен (401) при удалении. Запуск обновления и повтор запроса...")
                     if await self.plugin._force_token_refresh():
                         return await self.delete_message(message_id, retry_on_auth=False)
 
                 if resp.status_code != 204:
-                    logger.error(
-                        f"YouTube Client: ошибка удаления сообщения {message_id} (HTTP {resp.status_code}): {resp.text}")
+                    logger.error(f"YouTube Client: ошибка удаления сообщения {message_id} (HTTP {resp.status_code}): {resp.text}")
                     return False
                 return True
         except Exception as e:
@@ -456,7 +471,6 @@ class YouTubeApiClient:
             return False
 
     async def ban_user(self, user_id: str, reason: str = "", duration: int = None) -> bool:
-        """Накладывает блокировку или таймаут на пользователя по ID его канала."""
         if not self.live_chat_id:
             logger.warning("YouTube Client: liveChatId не определен, блокировка невозможна.")
             return False

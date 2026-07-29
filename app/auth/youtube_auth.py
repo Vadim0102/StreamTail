@@ -90,7 +90,8 @@ async def _exchange_code(client_id: str, client_secret: str, code: str) -> bool:
 
 async def _fetch_broadcast_id(access_token: str) -> str:
     headers = {"Authorization": f"Bearer {access_token}"}
-    for status in ("active", "upcoming", "all"):
+    # Опрашиваем только активные и предстоящие трансляции, исключая завершенные
+    for status in ("active", "upcoming"):
         try:
             async with httpx.AsyncClient(timeout=10) as client:
                 resp = await client.get(
@@ -107,15 +108,21 @@ async def _fetch_broadcast_id(access_token: str) -> str:
                 items = data.get("items", [])
                 if items:
                     for item in items:
+                        life_cycle = item.get("status", {}).get("lifeCycleStatus", "").lower()
+                        if life_cycle in ("complete", "completed", "revoked"):
+                            continue
                         privacy = item.get("status", {}).get("privacyStatus", "").lower()
                         if privacy == "public":
                             bid = item["id"]
                             logger.debug(f"YouTube: найден публичный broadcast_id={bid} (status={status})")
                             return bid
 
-                    bid = items[0]["id"]
-                    logger.debug(f"YouTube: выбран первый доступный broadcast_id={bid} (status={status})")
-                    return bid
+                    for item in items:
+                        life_cycle = item.get("status", {}).get("lifeCycleStatus", "").lower()
+                        if life_cycle not in ("complete", "completed", "revoked"):
+                            bid = item["id"]
+                            logger.debug(f"YouTube: выбран первый доступный broadcast_id={bid} (status={status})")
+                            return bid
         except Exception as e:
             logger.error(f"YouTube: ошибка поиска broadcast: {e}")
     return ""

@@ -6,6 +6,7 @@ from app.services.stream_service import StreamService
 from app.services.game_service import GameService
 from app.services.notification_service import NotificationService
 from app.services.chat_service import ChatService
+from app.services.tts_service import TTSService
 from app.core.scheduler import Scheduler
 from app.core.service_container import container
 from app.utils.config import load_config, save_config
@@ -18,7 +19,6 @@ import time
 class StreamTailApp:
     def __init__(self):
         self._is_shutdown = False
-        # Фиксируем точное время запуска программы в миллисекундах
         self.start_time_ms = int(time.time() * 1000)
 
         self.config = load_config()
@@ -28,11 +28,13 @@ class StreamTailApp:
         self.stream_service = StreamService(self.plugin_manager)
         self.game_service = GameService(self.config, self.plugin_manager)
         self.notification_service = NotificationService(self.event_bus)
+        self.tts_service = TTSService(self.config, self.event_bus)
 
         container.register("event_bus", self.event_bus)
         container.register("stream", self.stream_service)
         container.register("games", self.game_service)
         container.register("config", self.config)
+        container.register("tts", self.tts_service)
 
         self.chat_service = ChatService(self.plugin_manager, self.event_bus)
         container.register("chat", self.chat_service)
@@ -45,19 +47,17 @@ class StreamTailApp:
         self.plugin_manager.load_plugins()
 
         start_web_server(self)
+        self.tts_service.start()
 
         from app.ui.web.api import broadcast_chat_message_to_web
 
         def _should_send_to_overlay(data: dict) -> bool:
-            """Строгий фильтр: блокирует передачу в оверлей любых старых/исторических сообщений."""
             if not data or not isinstance(data, dict):
                 return False
 
-            # 1. Если явный флаг истории
             if data.get("is_history"):
                 return False
 
-            # 2. Если время сообщения раньше, чем запуск приложения (с запасом 5 сек)
             msg_ts = data.get("timestamp", 0)
             if msg_ts and msg_ts < (self.start_time_ms - 5000):
                 return False
@@ -133,6 +133,21 @@ class StreamTailApp:
                 if was_enabled and hasattr(plugin, "stop_chat_listener"):
                     asyncio.create_task(plugin.stop_chat_listener())
 
+    async def restart_platform_chat(self, platform_name: str):
+        plugin = self.plugin_manager.get(platform_name)
+        if plugin:
+            if hasattr(plugin, "stop_chat_listener"):
+                await plugin.stop_chat_listener()
+            if plugin.enabled and hasattr(plugin, "start_chat_listener"):
+                await plugin.start_chat_listener()
+
+    async def restart_all_chats(self):
+        for name, plugin in self.plugin_manager.all().items():
+            if hasattr(plugin, "stop_chat_listener"):
+                await plugin.stop_chat_listener()
+            if plugin.enabled and hasattr(plugin, "start_chat_listener"):
+                asyncio.create_task(plugin.start_chat_listener())
+
     async def shutdown_async(self):
         if self._is_shutdown:
             return
@@ -140,12 +155,13 @@ class StreamTailApp:
 
         logger.info("Остановка StreamTail...")
         self.scheduler.stop()
+        self.tts_service.stop()
 
         from app.ui.web.api import stop_web_server
         try:
             await stop_web_server()
         except Exception as e:
-            logger.debug(f"Ошибка при останове веб-сервера: {e!r}")
+            logger.debug(f"Ошибка при остановке веб-сервера: {e!r}")
 
         from app.utils.http_client import close_shared_client
         try:
@@ -174,6 +190,7 @@ class StreamTailApp:
 
         self._is_shutdown = True
         self.scheduler.stop()
+        self.tts_service.stop()
         for name, plugin in self.plugin_manager.all().items():
             if hasattr(plugin, "_chat_running"):
                 plugin._chat_running = False

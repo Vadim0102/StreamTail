@@ -1,6 +1,7 @@
 import asyncio
 import ssl
 import time
+import random
 from app.core.schemas import ChatMessage, ChatAuthor
 from app.utils import http_client
 from app.utils.logger import logger
@@ -42,12 +43,12 @@ class TwitchIRCClient:
     async def send_message(self, text: str, reply_parent_msg_id: str = None) -> bool:
         if self._writer and self._chat_running:
             try:
-                login = await self.plugin._fetch_user_login()
+                target_channel = self.plugin.channel_slug or await self.plugin._fetch_auth_user_login()
                 if reply_parent_msg_id:
                     self._writer.write(
-                        f"@reply-parent-msg-id={reply_parent_msg_id} PRIVMSG #{login} :{text}\r\n".encode())
+                        f"@reply-parent-msg-id={reply_parent_msg_id} PRIVMSG #{target_channel} :{text}\r\n".encode())
                 else:
-                    self._writer.write(f"PRIVMSG #{login} :{text}\r\n".encode())
+                    self._writer.write(f"PRIVMSG #{target_channel} :{text}\r\n".encode())
                 await self._writer.drain()
                 return True
             except Exception as e:
@@ -60,17 +61,24 @@ class TwitchIRCClient:
         while self._chat_running:
             reader, writer = None, None
             try:
-                await self.plugin._ensure_token_valid()
-                if not self.plugin.token:
-                    await asyncio.sleep(10)
+                target_channel = self.plugin.channel_slug
+                if not target_channel:
+                    target_channel = await self.plugin._fetch_auth_user_login()
+
+                if not target_channel:
+                    await asyncio.sleep(5)
                     continue
 
-                login = await self.plugin._fetch_user_login()
-                if not login:
-                    await asyncio.sleep(10)
-                    continue
+                auth_user = ""
+                if self.plugin.token:
+                    await self.plugin._ensure_token_valid()
+                    auth_user = await self.plugin._fetch_auth_user_login()
 
-                logger.info(f"Twitch Chat IRC: Подключение к SSL-порту для #{login}...")
+                # Если пользователь не авторизован через OAuth, подключаемся в анонимном режиме (justinfan)
+                if not auth_user or not self.plugin.token:
+                    auth_user = f"justinfan{random.randint(10000, 99999)}"
+
+                logger.info(f"Twitch Chat IRC: Подключение к #{target_channel} (NICK: {auth_user})...")
                 ssl_context = ssl.create_default_context()
 
                 proxy = http_client.get_proxy_settings()
@@ -86,17 +94,18 @@ class TwitchIRCClient:
                 backoff = 5
 
                 writer.write("CAP REQ :twitch.tv/tags twitch.tv/commands twitch.tv/membership\r\n".encode())
-                writer.write(f"PASS oauth:{self.plugin.token}\r\n".encode())
-                writer.write(f"NICK {login}\r\n".encode())
+                if self.plugin.token and not auth_user.startswith("justinfan"):
+                    writer.write(f"PASS oauth:{self.plugin.token}\r\n".encode())
+                writer.write(f"NICK {auth_user}\r\n".encode())
                 await writer.drain()
 
-                await asyncio.sleep(0.5)
-                writer.write(f"JOIN #{login}\r\n".encode())
+                await asyncio.sleep(0.3)
+                writer.write(f"JOIN #{target_channel}\r\n".encode())
                 await writer.drain()
 
-                logger.info("Twitch Chat IRC: авторизация в сокете выполнена.")
+                logger.info(f"Twitch Chat IRC: авторизация в сокете выполнена (канал #{target_channel}).")
 
-                asyncio.create_task(self._fetch_and_load_chat_history(login))
+                asyncio.create_task(self._fetch_and_load_chat_history(target_channel))
 
                 while self._chat_running:
                     line_bytes = await reader.readline()
@@ -110,7 +119,7 @@ class TwitchIRCClient:
                         await writer.drain()
                         continue
 
-                    self._parse_line(line, login)
+                    self._parse_line(line, target_channel)
 
             except asyncio.CancelledError:
                 break
@@ -172,7 +181,6 @@ class TwitchIRCClient:
                 bus.emit("chat.message_received", msg.to_dict())
 
     def _parse_irc_message(self, line: str, channel_login: str, is_history: bool = False) -> ChatMessage | None:
-        """Отказоустойчивый парсинг IRC-сообщений, исключающий срез первой буквы."""
         try:
             if " PRIVMSG " not in line:
                 return None
@@ -206,14 +214,12 @@ class TwitchIRCClient:
 
             user_id = tags.get("user-id", "")
 
-            # Извлечение точного сообщения с сохранением первой буквы
             chan_and_text = msg_part.split(" :", 1)
             if len(chan_and_text) == 2:
                 message_text = chan_and_text[1]
             else:
                 message_text = msg_part.split(" ", 1)[1] if " " in msg_part else msg_part
 
-            # Серверное время отправки Twitch (в миллисекундах)
             ts_raw = tags.get("tmi-sent-ts")
             try:
                 timestamp = int(ts_raw) if ts_raw and ts_raw.isdigit() else int(time.time() * 1000)
@@ -279,7 +285,6 @@ class TwitchIRCClient:
         except Exception as e:
             logger.debug(f"Twitch Chat: не удалось получить историю чата: {e!r}")
         finally:
-            # Гарантированное событие завершения выгрузки истории
             from app.core.service_container import container
             bus = container.get("event_bus")
             if bus:

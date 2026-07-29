@@ -19,10 +19,8 @@ class YouTubeChatClient:
         self._chat_running = True
         self._main_loop = asyncio.get_running_loop()
 
-        # 1. Загружаем начальную историю через API при запуске
         asyncio.create_task(self._load_initial_history())
 
-        # 2. Запускаем фоновый поток для рилтайм-чтения
         self._thread = threading.Thread(target=self._chat_thread_loop, daemon=True)
         self._thread.start()
         logger.info("YouTube Chat: запущен фоновый поток pytchat.")
@@ -110,7 +108,6 @@ class YouTubeChatClient:
             return None
 
     def _parse_message(self, c, is_history: bool = False) -> ChatMessage | None:
-        """Парсинг сообщений из потока pytchat."""
         try:
             author_obj = c.author
             badges_list = []
@@ -178,37 +175,71 @@ class YouTubeChatClient:
         self._chat_running = False
         logger.info("YouTube Chat: остановка фонового потока pytchat.")
 
+    async def _resolve_broadcast_id(self) -> str:
+        raw_bid = self.plugin.broadcast_id
+        if not raw_bid:
+            return ""
+        from app.platforms.youtube.plugin import resolve_youtube_live_from_url
+        bid = await resolve_youtube_live_from_url(raw_bid)
+        return bid
+
     def _chat_thread_loop(self):
-        backoff = 5
+        last_logged_bid = None
+        failed_attempts = 0
 
         while self._chat_running:
-            broadcast_id = self.plugin.broadcast_id
+            broadcast_id = ""
+            try:
+                if self._main_loop and self._main_loop.is_running():
+                    future = asyncio.run_coroutine_threadsafe(
+                        self._resolve_broadcast_id(), self._main_loop
+                    )
+                    broadcast_id = future.result(timeout=10)
+            except Exception:
+                broadcast_id = self.plugin.broadcast_id
+
             if not broadcast_id:
                 time.sleep(5)
                 continue
 
-            logger.info(f"YouTube Chat: подключение к трансляции ID={broadcast_id}...")
+            # Логируем подключение только при реальной смене broadcast_id
+            if broadcast_id != last_logged_bid:
+                logger.info(f"YouTube Chat: подключение к трансляции ID={broadcast_id}...")
+                last_logged_bid = broadcast_id
+                failed_attempts = 0
+
             try:
                 chat = pytchat.create(video_id=broadcast_id, interruptable=False)
-                first_poll = True  # Первый запрос из pytchat содержит старый буфер сообщений
+                first_poll = True
+                poll_count = 0
 
                 while self._chat_running and chat.is_alive():
                     data = chat.get()
                     if data and data.items:
                         for c in data.items:
-                            # Маркируем первый пакет сообщений как историю
                             msg = self._parse_message(c, is_history=first_poll)
                             if msg:
                                 self._main_loop.call_soon_threadsafe(self._emit_message, msg)
-                        first_poll = False  # Последующие пакеты являются новыми реальными сообщениями
+                        first_poll = False
 
+                    poll_count += 1
                     time.sleep(0.1)
 
-                backoff = 5
+                if poll_count > 5:
+                    failed_attempts = 0
+                else:
+                    failed_attempts += 1
 
             except Exception as e:
-                logger.error(f"YouTube Chat: ошибка в потоке чтения чата: {e!r}. Реконнект через {backoff}с...")
-                time.sleep(backoff)
-                backoff = min(backoff * 2, 60)
-            finally:
-                time.sleep(5)
+                failed_attempts += 1
+                if failed_attempts == 1:
+                    logger.warning(f"YouTube Chat: не удалось подключиться к чату {broadcast_id}: {e!r}")
+                elif failed_attempts % 10 == 0:
+                    logger.debug(f"YouTube Chat: повторные попытки подключения к {broadcast_id} ({failed_attempts} сбоев)")
+
+            if not self._chat_running:
+                break
+
+            # Если стрим оффлайн или завершен, делаем более редкие повторы, устраняя логи в цикле
+            sleep_time = 15 if failed_attempts > 0 else 5
+            time.sleep(sleep_time)

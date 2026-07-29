@@ -16,9 +16,7 @@ class TwitchPlugin(BasePlugin):
 
         self.api_client = TwitchHelixClient(self)
         self.chat_client = TwitchIRCClient(self)
-        self.eventsub_client = TwitchEventSubClient(self)  # Инициализация Real-time WebSockets клиента
-        # IRC-сокет, EventSub-сокет и планировщик статуса дергают _ensure_token_valid
-        # параллельно — без лока каждый из них независимо шлёт свой refresh-запрос.
+        self.eventsub_client = TwitchEventSubClient(self)
         self._token_refresh_lock = asyncio.Lock()
 
     def get_icon_image(self):
@@ -51,6 +49,20 @@ class TwitchPlugin(BasePlugin):
     def broadcaster_id(self):
         return self.token_data.get("broadcaster_id") or self.config.get("broadcaster_id")
 
+    @property
+    def channel_slug(self) -> str:
+        """Извлекает логин канала Twitch из строки ввода или ссылки типа https://twitch.tv/username."""
+        raw = self.config.get("channel", "").strip()
+        if not raw:
+            raw = self.token_data.get("broadcaster_login", "")
+        if not raw:
+            return ""
+        if "twitch.tv/" in raw:
+            raw = raw.split("twitch.tv/")[-1].split("/")[0].split("?")[0]
+        if raw.startswith("@"):
+            raw = raw[1:]
+        return raw.strip().lower()
+
     async def _ensure_token_valid(self) -> bool:
         if is_token_valid("twitch"):
             return True
@@ -70,7 +82,8 @@ class TwitchPlugin(BasePlugin):
                 return await twitch_auth.refresh(c_id, c_sec, r_token)
             return False
 
-    async def _fetch_user_login(self) -> str:
+    async def _fetch_auth_user_login(self) -> str:
+        """Возвращает логин авторизованного пользователя (владельца токена)."""
         cached_login = self.token_data.get("broadcaster_login")
         if cached_login:
             return cached_login
@@ -79,7 +92,7 @@ class TwitchPlugin(BasePlugin):
             return ""
 
         try:
-            async with http_client.create_client(timeout=15.0) as client:
+            async with http_client.create_client(timeout=10.0) as client:
                 resp = await client.get("https://api.twitch.tv/helix/users", headers={
                     "Client-Id": self.token_data.get("client_id", self.client_id),
                     "Authorization": f"Bearer {self.token}"
@@ -94,8 +107,14 @@ class TwitchPlugin(BasePlugin):
                         set_token("twitch", tdata)
                         return login
         except Exception as e:
-            logger.error(f"Twitch Plugin: не удалось получить логин пользователя: {e}")
+            logger.debug(f"Twitch Plugin: не удалось получить логин авторизованного пользователя: {e}")
         return ""
+
+    async def _fetch_user_login(self) -> str:
+        """Возвращает логин целевого канала."""
+        if self.channel_slug:
+            return self.channel_slug
+        return await self._fetch_auth_user_login()
 
     async def get_status(self):
         return await self.api_client.fetch_status()
@@ -126,11 +145,11 @@ class TwitchPlugin(BasePlugin):
 
     async def start_chat_listener(self):
         await self.chat_client.start()
-        await self.eventsub_client.start()  # Запуск реал-тайм прослушивания событий
+        await self.eventsub_client.start()
 
     async def stop_chat_listener(self):
         await self.chat_client.stop()
-        await self.eventsub_client.stop()  # Остановка реал-тайм прослушивания событий
+        await self.eventsub_client.stop()
 
     async def send_chat_message(self, text: str, reply_parent_msg_id: str = None) -> bool:
         return await self.chat_client.send_message(text, reply_parent_msg_id)

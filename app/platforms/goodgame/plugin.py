@@ -13,8 +13,6 @@ class GoodGamePlugin(BasePlugin):
         self._last_real_id = None
         self._cached_user_login = None
         self._sent_messages_cache = []
-        # Не даёт нескольким параллельным вызовам (чат-сокет, планировщик, EventSub и т.д.)
-        # одновременно запускать свой собственный refresh одного и того же токена.
         self._token_refresh_lock = asyncio.Lock()
 
         from app.platforms.goodgame.chat import GoodGameChatClient
@@ -27,7 +25,6 @@ class GoodGamePlugin(BasePlugin):
         draw = ImageDraw.Draw(img)
 
         draw.ellipse([1, 1, 12, 12], fill="#F68B1F")
-
         draw.arc([3, 3, 10, 10], 30, 320, fill="white", width=2)
         draw.rectangle([7, 6, 10, 8], fill="white")
 
@@ -39,7 +36,6 @@ class GoodGamePlugin(BasePlugin):
 
     @property
     def token(self) -> str:
-        """Возвращает чистый OAuth2 Access Token из хранилища токенов."""
         return self.token_data.get("access_token", "")
 
     @property
@@ -47,9 +43,16 @@ class GoodGamePlugin(BasePlugin):
         raw = self.config.get("channel", "").strip()
         if not raw:
             return ""
-        if "/" in raw:
-            return raw.rstrip("/").split("/")[-1]
-        return raw
+        if "goodgame.ru/" in raw:
+            parts = [p for p in raw.split("goodgame.ru/")[-1].strip("/").split("/") if p]
+            if parts:
+                if parts[0] in ("channel", "user", "streams") and len(parts) > 1:
+                    raw = parts[1]
+                else:
+                    raw = parts[0]
+        if raw.startswith("@"):
+            raw = raw[1:]
+        return raw.strip().lower()
 
     @property
     def headers(self):
@@ -63,8 +66,6 @@ class GoodGamePlugin(BasePlugin):
             return True
 
         async with self._token_refresh_lock:
-            # Пока мы ждали лок, токен мог уже обновить другой параллельный вызов —
-            # повторная проверка не даёт сделать лишний запрос к серверу авторизации.
             if is_token_valid("goodgame"):
                 return True
 
@@ -80,6 +81,19 @@ class GoodGamePlugin(BasePlugin):
             return False
 
     async def _get_stream_id(self, client: httpx.AsyncClient) -> str:
+        slug = self.channel_slug
+        if slug:
+            try:
+                url = f"https://goodgame.ru/api/4/users/{slug}/stream"
+                resp = await client.get(url)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    stream_id = data.get("id") or data.get("stream_id")
+                    if stream_id:
+                        return str(stream_id)
+            except Exception as e:
+                logger.debug(f"GoodGame: Не удалось получить ID по имени канала {slug}: {e!r}")
+
         if self.token:
             try:
                 resp = await client.get("https://goodgame.ru/api/4/user", headers=self.headers)
@@ -90,18 +104,6 @@ class GoodGamePlugin(BasePlugin):
                         return str(stream_id)
             except Exception as e:
                 logger.debug(f"GoodGame: Не удалось получить ID из профиля: {e!r}")
-
-        slug = self.channel_slug
-        if slug:
-            try:
-                url = f"https://goodgame.ru/api/4/users/{slug}/stream"
-                resp = await client.get(url)
-                if resp.status_code == 200:
-                    stream_id = resp.json().get("id")
-                    if stream_id:
-                        return str(stream_id)
-            except Exception as e:
-                logger.debug(f"GoodGame: Не удалось получить ID по имени канала {slug}: {e!r}")
 
         return ""
 
@@ -142,11 +144,25 @@ class GoodGamePlugin(BasePlugin):
 
     async def get_status(self):
         status = {"is_live": False, "viewers": 0, "title": "", "game": ""}
+        slug = self.channel_slug
 
         try:
             async with http_client.create_client() as client:
-                stream_id = await self._get_stream_id(client)
+                if slug:
+                    url = f"https://goodgame.ru/api/4/users/{slug}/stream"
+                    resp = await client.get(url)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        if isinstance(data, dict):
+                            status.update({
+                                "is_live": data.get("online", False),
+                                "viewers": data.get("viewers", 0),
+                                "title": data.get("title") or "",
+                                "game": data.get("gameObj", {}).get("title", "") if data.get("gameObj") else ""
+                            })
+                            return status
 
+                stream_id = await self._get_stream_id(client)
                 if stream_id:
                     url = f"https://goodgame.ru/api/4/streams/{stream_id}"
                     resp = await client.get(url)
@@ -156,22 +172,8 @@ class GoodGamePlugin(BasePlugin):
                         status.update({
                             "is_live": stream.get("online", False),
                             "viewers": stream.get("viewers", 0),
-                            "title": stream.get("title", ""),
+                            "title": stream.get("title") or "",
                             "game": stream.get("gameObj", {}).get("title", "") if stream.get("gameObj") else ""
-                        })
-                        return status
-
-                slug = self.channel_slug
-                if slug:
-                    url = f"https://goodgame.ru/api/4/users/{slug}/stream"
-                    resp = await client.get(url)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        status.update({
-                            "is_live": data.get("online", False),
-                            "viewers": data.get("viewers", 0),
-                            "title": data.get("title", ""),
-                            "game": data.get("gameObj", {}).get("title", "") if data.get("gameObj") else ""
                         })
         except Exception as e:
             logger.error(f"GoodGame: ошибка получения статуса: {e!r}")

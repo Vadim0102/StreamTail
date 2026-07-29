@@ -12,9 +12,8 @@ class LiveVKPlugin(BasePlugin):
         super().__init__(config)
         self.api_base = "https://api.live.vkvideo.ru/v1"
         self._last_real_id = None
-        self._sent_messages_cache = []  # Кэш строк для дедупликации собственных сообщений
+        self._sent_messages_cache = []
 
-        # Инициализация асинхронного Centrifugo чат-клиента
         from app.platforms.livevk.chat import LiveVKChatClient
         self.chat_client = LiveVKChatClient(self)
 
@@ -25,9 +24,7 @@ class LiveVKPlugin(BasePlugin):
         draw = ImageDraw.Draw(img)
 
         draw.ellipse([1, 1, 12, 12], fill="#0077FF")
-
         draw.polygon([(5, 4), (10, 7), (5, 10)], fill="white")
-
         draw.arc([0, 0, 13, 13], 300, 60, fill="#00FF88", width=2)
 
         return img
@@ -86,12 +83,19 @@ class LiveVKPlugin(BasePlugin):
 
     @property
     def owner_id(self) -> str:
-        raw = self.config.get("owner_id", "").strip()
+        """Извлекает ID или имя канала VK Видео из поля ввода или прямой ссылки https://live.vkvideo.ru/username."""
+        raw = self.config.get("owner_id", "").strip() or self.config.get("channel", "").strip()
         if not raw:
             return ""
-        if "/" in raw:
-            raw = raw.rstrip("/").split("/")[-1]
-        return raw.lower()
+        if "live.vkvideo.ru/" in raw:
+            raw = raw.split("live.vkvideo.ru/")[-1].split("/")[0].split("?")[0]
+        elif "vkplay.live/" in raw:
+            raw = raw.split("vkplay.live/")[-1].split("/")[0].split("?")[0]
+        elif "vk.video/" in raw:
+            raw = raw.split("vk.video/")[-1].split("/")[0].split("?")[0]
+        if raw.startswith("@"):
+            raw = raw[1:]
+        return raw.strip().lower()
 
     @property
     def headers(self):
@@ -250,7 +254,6 @@ class LiveVKPlugin(BasePlugin):
         await self.chat_client.stop()
 
     async def _fetch_user_login(self) -> str:
-        """Получает и кэширует отображаемый никнейм стримера для локального эха."""
         cached_name = self.token_data.get("broadcaster_name")
         if cached_name:
             return cached_name
@@ -277,12 +280,10 @@ class LiveVKPlugin(BasePlugin):
         return self.owner_id
 
     async def send_chat_message(self, text: str, reply_parent_msg_id: str = None) -> bool:
-        """Отправляет текстовое сообщение в чат VK Video Live."""
         if not self.token:
             return False
 
         try:
-            # Запоминаем строку в кэш отправленных сообщений для искючения дубликата из сокета
             self._sent_messages_cache.append(text)
             if len(self._sent_messages_cache) > 20:
                 self._sent_messages_cache.pop(0)

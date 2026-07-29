@@ -12,3 +12,8 @@ pystray>=0.19.3
 Pillow>=10.2.0
 websockets>=11.0.3
 git+https://github.com/Vadim0102/pytchat.git
+edge-tts>=6.1.0
+sounddevice>=0.4.6
+soundfile>=0.12.1
+pygame-ce>=2.5.0
+cryptography>=42.0.0

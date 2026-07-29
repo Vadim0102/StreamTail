@@ -1,13 +1,12 @@
 import asyncio
 import time
+import httpx
 from app.core.schemas import ChatMessage, ChatAuthor
 from app.utils import http_client
 from app.utils.logger import logger
 
 
 class RutubeChatClient:
-    """Асинхронный клиент чата RUTUBE (Poll & Send API на основе HTTP/2)."""
-
     def __init__(self, plugin):
         self.plugin = plugin
         self._task = None
@@ -30,7 +29,6 @@ class RutubeChatClient:
         logger.info("RUTUBE Chat: опрос чата остановлен.")
 
     async def send_message(self, text: str, reply_parent_msg_id: str = None) -> bool:
-        """Отправка текстового сообщения в чат RUTUBE."""
         if not self.plugin.token:
             logger.warning("RUTUBE Chat: Нет токена/кук для отправки сообщения.")
             return False
@@ -70,7 +68,6 @@ class RutubeChatClient:
         return False
 
     async def _resolve_broadcast_id(self) -> str:
-        """Определяет актуальный broadcast_id для подключения к чату."""
         bid = self.plugin.broadcast_id
         if bid:
             return bid
@@ -79,9 +76,8 @@ class RutubeChatClient:
             broadcasts = await self.plugin.get_broadcasts()
             if broadcasts:
                 for b in broadcasts:
-                    if b.get("status") in ("live", "actual"):
+                    if b.get("status") in ("live", "actual", "wait"):
                         return b["id"]
-                return broadcasts[0]["id"]
         except Exception as e:
             logger.debug(f"RUTUBE Chat: ошибка автоопределения broadcast_id: {e!r}")
 
@@ -108,13 +104,15 @@ class RutubeChatClient:
 
             except asyncio.CancelledError:
                 break
+            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.NetworkError) as e:
+                logger.debug(f"RUTUBE Chat: сетевое переподключение (сброс соединения сервером): {e!r}")
+                await asyncio.sleep(2)
             except Exception as e:
                 logger.error(f"RUTUBE Chat: ошибка опроса: {e!r}. Реконнект через {backoff}с...")
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 60)
 
     async def _fetch_initial_history(self, broadcast_id: str):
-        """Загружает начальное состояние чата при старте."""
         url = f"https://rutube.ru/api/chat/{broadcast_id}"
         params = {
             "time": "0",
@@ -139,7 +137,6 @@ class RutubeChatClient:
                 bus.emit("chat.history_loaded", {"platform": "rutube"})
 
     async def _poll_chat(self, broadcast_id: str):
-        """Регулярный опрос новых сообщений."""
         url = f"https://rutube.ru/api/chat/{broadcast_id}"
         params = {
             "time": self._last_timestamp,

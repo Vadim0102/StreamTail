@@ -43,17 +43,19 @@ class KickPlugin(BasePlugin):
 
     @property
     def is_unofficial(self) -> bool:
-        """Определяет, куки это или стандартный OAuth-токен."""
         return token_parser.is_cookie_format(self.token)
 
     @property
     def channel_slug(self) -> str:
+        """Извлекает никнейм Kick из имени или прямой ссылки https://kick.com/username."""
         raw = self.config.get("channel", "").strip()
         if not raw:
             return ""
-        if "/" in raw:
-            return raw.rstrip("/").split("/")[-1]
-        return raw
+        if "kick.com/" in raw:
+            raw = raw.split("kick.com/")[-1].split("/")[0].split("?")[0]
+        if raw.startswith("@"):
+            raw = raw[1:]
+        return raw.strip().lower()
 
     @property
     def headers(self) -> dict:
@@ -69,7 +71,6 @@ class KickPlugin(BasePlugin):
         if active_token:
             if self.is_unofficial:
                 headers["Cookie"] = active_token
-                # Извлекаем и декодируем защитный XSRF-TOKEN из куки
                 xsrf = token_parser.extract_cookie(active_token, "XSRF-TOKEN")
                 if xsrf:
                     headers["X-XSRF-TOKEN"] = xsrf
@@ -79,7 +80,6 @@ class KickPlugin(BasePlugin):
         return headers
 
     async def _ensure_app_token_valid(self) -> str:
-        """Получает App Access Token (Client Credentials) в память для чтения статуса."""
         if self._app_token:
             return self._app_token
 
@@ -140,7 +140,6 @@ class KickPlugin(BasePlugin):
                 active_token = app_tok
                 is_official = True
 
-        # Метод 1: Официальный API (Без Cloudflare)
         if active_token and is_official:
             try:
                 async with http_client.create_client(timeout=10) as client:
@@ -167,7 +166,6 @@ class KickPlugin(BasePlugin):
                                 if stream_data.get("category"):
                                     game = stream_data.get("category", {}).get("name") or ""
 
-                            # Fallback на оффлайн метаданные
                             if not title:
                                 title = ch_data.get("stream_title") or ch_data.get("title") or ""
                             if not game:
@@ -184,7 +182,6 @@ class KickPlugin(BasePlugin):
             except Exception as e:
                 logger.debug(f"Kick (Официальный API): Ошибка get_status: {e!r}")
 
-        # Метод 2: Резервный публичный метод
         try:
             async with http_client.create_client(timeout=10) as client:
                 resp = await client.get(
@@ -226,7 +223,6 @@ class KickPlugin(BasePlugin):
             return "Kick: Токен пользователя не задан — смена названия недоступна"
         slug = self.channel_slug
 
-        # Официальный метод (api.kick.com)
         if not self.is_unofficial:
             try:
                 async with http_client.create_client(timeout=10) as client:
@@ -241,7 +237,6 @@ class KickPlugin(BasePlugin):
             except Exception as e:
                 return f"Kick API: ошибка запроса — {e!r}"
 
-        # Неофициальный метод (Cookies)
         try:
             async with http_client.create_client(timeout=10) as client:
                 resp = await client.put(
@@ -266,7 +261,6 @@ class KickPlugin(BasePlugin):
 
         slug = self.channel_slug
 
-        # Официальный метод
         if not self.is_unofficial:
             try:
                 async with http_client.create_client(timeout=10) as client:
@@ -281,7 +275,6 @@ class KickPlugin(BasePlugin):
             except Exception as e:
                 return f"Kick: ошибка — {e!r}"
 
-        # Неофициальный метод
         try:
             async with http_client.create_client(timeout=10) as client:
                 resp = await client.put(

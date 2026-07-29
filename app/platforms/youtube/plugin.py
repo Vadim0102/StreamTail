@@ -1,3 +1,4 @@
+import re
 import asyncio
 from app.plugins.base import BasePlugin
 from app.auth.token_store import get_token, is_token_valid
@@ -8,15 +9,86 @@ from app.platforms.youtube.client import YouTubeApiClient
 from app.platforms.youtube.chat import YouTubeChatClient
 
 
+def extract_youtube_id(raw: str) -> str:
+    """Извлекает валидный 11-значный Video ID YouTube из ссылок любых типов."""
+    if not raw:
+        return ""
+    raw = raw.strip()
+
+    if "watch?v=" in raw:
+        match = re.search(r'v=([a-zA-Z0-9_-]{11})', raw)
+        if match:
+            return match.group(1)
+
+    if "youtu.be/" in raw:
+        match = re.search(r'youtu\.be/([a-zA-Z0-9_-]{11})', raw)
+        if match:
+            return match.group(1)
+
+    if "/live/" in raw and not raw.endswith("/live"):
+        match = re.search(r'/live/([a-zA-Z0-9_-]{11})', raw)
+        if match:
+            return match.group(1)
+
+    if "/embed/" in raw:
+        match = re.search(r'/embed/([a-zA-Z0-9_-]{11})', raw)
+        if match:
+            return match.group(1)
+
+    if len(raw) == 11 and re.match(r'^[a-zA-Z0-9_-]{11}$', raw):
+        return raw
+
+    return raw
+
+
+async def resolve_youtube_live_from_url(url_or_handle: str) -> str:
+    """Динамически извлекает активный videoId по ссылке на канал / стрим (например @handle/live)."""
+    if not url_or_handle:
+        return ""
+
+    extracted = extract_youtube_id(url_or_handle)
+    if len(extracted) == 11 and "/" not in extracted:
+        return extracted
+
+    channel_url = url_or_handle.strip()
+    if not channel_url.startswith("http"):
+        if channel_url.startswith("@"):
+            channel_url = f"https://www.youtube.com/{channel_url}/live"
+        else:
+            channel_url = f"https://www.youtube.com/@{channel_url}/live"
+    elif not channel_url.endswith("/live") and "@" in channel_url:
+        channel_url = channel_url.rstrip("/") + "/live"
+
+    try:
+        async with http_client.create_client(timeout=10.0) as client:
+            resp = await client.get(channel_url, headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+            }, follow_redirects=True)
+            if resp.status_code == 200:
+                final_url = str(resp.url)
+                if "watch?v=" in final_url:
+                    match = re.search(r'v=([a-zA-Z0-9_-]{11})', final_url)
+                    if match:
+                        return match.group(1)
+
+                match = re.search(r'"videoId"\s*:\s*"([a-zA-Z0-9_-]{11})"', resp.text)
+                if match:
+                    return match.group(1)
+    except Exception as e:
+        logger.debug(f"YouTube: ошибка определения live video_id по ссылке {url_or_handle}: {e!r}")
+
+    return extracted
+
+
 class YouTubePlugin(BasePlugin):
     def __init__(self, config=None):
         super().__init__(config)
         self.api_client = YouTubeApiClient(self)
         self.chat_client = YouTubeChatClient(self)
 
-        self._last_real_id = None  # ID последнего отправленного сообщения
-        self._sent_messages_cache = []  # История отправленных строк для дедупликации
-        self._chat_history_cache = {}  # Временная история чата (ID -> Данные сообщения)
+        self._last_real_id = None
+        self._sent_messages_cache = []
+        self._chat_history_cache = {}
         self._token_refresh_lock = asyncio.Lock()
 
     def get_icon_image(self):
@@ -39,8 +111,9 @@ class YouTubePlugin(BasePlugin):
         return self.token_data.get("access_token")
 
     @property
-    def broadcast_id(self):
-        return self.token_data.get("broadcast_id") or self.config.get("broadcast_id")
+    def broadcast_id(self) -> str:
+        raw = self.token_data.get("broadcast_id") or self.config.get("broadcast_id") or self.config.get("channel") or ""
+        return extract_youtube_id(raw)
 
     async def _ensure_token_valid(self) -> bool:
         if is_token_valid("youtube"):
@@ -62,7 +135,6 @@ class YouTubePlugin(BasePlugin):
             return False
 
     async def _force_token_refresh(self) -> bool:
-        """Принудительно запрашивает новый Access Token, игнорируя локальные проверки времени."""
         tdata = self.token_data
         r_token = tdata.get("refresh_token")
         c_id = tdata.get("client_id")
@@ -75,14 +147,17 @@ class YouTubePlugin(BasePlugin):
         return False
 
     async def get_status(self):
-        if not self.token:
-            return {"is_live": False, "viewers": 0, "title": "", "game": ""}
-
-        await self._ensure_token_valid()
-
-        # Автоматическое определение broadcast_id при его отсутствии
         broadcast_id = self.broadcast_id
+
+        if "/" in broadcast_id or broadcast_id.startswith("@"):
+            resolved = await resolve_youtube_live_from_url(broadcast_id)
+            if resolved and "/" not in resolved:
+                broadcast_id = resolved
+
         if not broadcast_id:
+            if not self.token:
+                return {"is_live": False, "viewers": 0, "title": "", "game": ""}
+            await self._ensure_token_valid()
             from app.auth.youtube_auth import _fetch_broadcast_id
             from app.auth.token_store import set_token
             bid = await _fetch_broadcast_id(self.token)
@@ -94,7 +169,20 @@ class YouTubePlugin(BasePlugin):
             else:
                 return {"is_live": False, "viewers": 0, "title": "", "game": ""}
 
-        return await self.api_client.fetch_status(broadcast_id)
+        if self.token:
+            await self._ensure_token_valid()
+
+        status = await self.api_client.fetch_status(broadcast_id)
+
+        # Сбрасываем автоматический broadcast_id, если эфир был завершен
+        if status.get("custom_status") in ("🔴 ЗАВЕРШЕН", "🔴 ОФФЛАЙН") and not self.config.get("broadcast_id"):
+            tdata = self.token_data
+            if "broadcast_id" in tdata:
+                tdata.pop("broadcast_id", None)
+                from app.auth.token_store import set_token
+                set_token("youtube", tdata)
+
+        return status
 
     async def get_broadcasts(self) -> list:
         if not self.token:
@@ -119,7 +207,6 @@ class YouTubePlugin(BasePlugin):
             return "YouTube: Нет токена"
         await self._ensure_token_valid()
 
-        # Нормализация категорий
         categories_map = {
             "gaming": "20", "games": "20", "игры": "20",
             "people": "22", "blogs": "22", "блоги": "22",
@@ -130,7 +217,7 @@ class YouTubePlugin(BasePlugin):
         }
 
         normalized = game.lower().strip()
-        category_id = "20"  # По умолчанию Игры
+        category_id = "20"
         for k, v in categories_map.items():
             if k in normalized:
                 category_id = v
@@ -167,7 +254,6 @@ class YouTubePlugin(BasePlugin):
         return await self.api_client.upload_thumbnail_image(self.broadcast_id, image_path)
 
     async def _fetch_user_login(self) -> str:
-        """Получает и кэширует реальное название канала для корректного отображения эха."""
         cached_name = self.token_data.get("broadcaster_name")
         if cached_name:
             return cached_name
@@ -234,7 +320,6 @@ class YouTubePlugin(BasePlugin):
             return False
         await self._ensure_token_valid()
 
-        # ИСПРАВЛЕНО: Убрана ошибочная проверка "LCC.", так как LCC. - это валидный API-формат ID, готовый к удалению
         if str(message_id).startswith("yt_") or str(message_id).startswith("ChwK") or len(message_id) < 30:
             cached_data = self._chat_history_cache.get(message_id)
             if not cached_data:
@@ -244,7 +329,6 @@ class YouTubePlugin(BasePlugin):
             logger.info(f"YouTube Plugin: Попытка сопоставить scraped ID {message_id} с реальным API ID...")
             real_id = await self.api_client.resolve_scraped_id(message_id, cached_data)
             if real_id:
-                # Обновляем ID на экране
                 from app.core.service_container import container
                 bus = container.get("event_bus")
                 if bus:
@@ -260,7 +344,6 @@ class YouTubePlugin(BasePlugin):
 
         res = await self.api_client.delete_message(message_id)
         if res:
-            # Вручную посылаем событие удаления в интерфейс
             from app.core.service_container import container
             bus = container.get("event_bus")
             if bus:
@@ -269,7 +352,6 @@ class YouTubePlugin(BasePlugin):
         return False
 
     async def pin_chat_message(self, message_id: str, duration: int = None) -> bool:
-        """YouTube API не имеет методов для закрепления сообщений сторонними приложениями."""
         logger.warning("YouTube: Платформа YouTube Live Chat API не поддерживает закрепление сообщений сторонними приложениями.")
         return False
 

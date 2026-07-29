@@ -4,10 +4,6 @@ const urlParams = new URLSearchParams(window.location.search);
 const fadeTimeoutSec = parseInt(urlParams.get("fade") || "30", 10);
 const fadeTimeoutMs = (fadeTimeoutSec > 0 ? fadeTimeoutSec : 30) * 1000;
 
-// Подключение к WebSocket
-const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-const ws = new WebSocket(protocol + "//" + window.location.host + "/api/chat/ws");
-
 // SVG-иконки платформ
 const PLATFORM_ICONS = {
     twitch: `<svg class="platform-icon" viewBox="0 0 24 24"><path fill="currentColor" d="M11.571 4.714h1.715v5.143h-1.715zm4.715 0H18v5.143h-1.714zM6 0L1.714 4.286v15.428h5.143V24l4.286-4.286h3.428L22.286 12V0zm14.571 11.143l-3.428 3.428h-3.429l-3 3v-3H6.857V1.714h13.714z"/></svg>`,
@@ -34,9 +30,58 @@ const AUTHOR_COLORS = {
     rutube: "#8ce2f2"
 };
 
-ws.onmessage = function(event) {
-    const data = JSON.parse(event.data);
+let ws = null;
+let reconnectTimer = null;
 
+function connectWebSocket() {
+    if (ws) {
+        try { ws.close(); } catch(e) {}
+        ws = null;
+    }
+
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = protocol + "//" + window.location.host + "/api/chat/ws";
+
+    ws = new WebSocket(wsUrl);
+
+    ws.onopen = function() {
+        console.log("StreamTail Overlay: WebSocket сокет успешно подключен.");
+        if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+        }
+    };
+
+    ws.onmessage = function(event) {
+        try {
+            const data = JSON.parse(event.data);
+            handleOverlayMessage(data);
+        } catch(e) {
+            console.error("StreamTail Overlay: ошибка разбора сообщения:", e);
+        }
+    };
+
+    ws.onclose = function() {
+        console.warn("StreamTail Overlay: Соединение закрыто. Повторная попытка через 3 секунды...");
+        scheduleReconnect();
+    };
+
+    ws.onerror = function(err) {
+        console.error("StreamTail Overlay: Ошибка сокета:", err);
+        try { ws.close(); } catch(e) {}
+    };
+}
+
+function scheduleReconnect() {
+    if (!reconnectTimer) {
+        reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            connectWebSocket();
+        }, 3000);
+    }
+}
+
+function handleOverlayMessage(data) {
     if (data.action === "update_id") {
         const el = document.getElementById("msg-" + data.old_id);
         if (el) el.id = "msg-" + data.new_id;
@@ -59,7 +104,6 @@ ws.onmessage = function(event) {
     }
 
     const msg = data;
-    // Игнорируем исторические сообщения (дополнительная защита клиента)
     if (msg.is_history || !msg.id || document.getElementById("msg-" + msg.id)) {
         return;
     }
@@ -97,15 +141,12 @@ ws.onmessage = function(event) {
         </div>
     `;
 
-    // Новые сообщения вставляются последовательно вниз
     container.appendChild(box);
 
-    // Удаляем наиболее старые верхние элементы при превышении лимита
     if (container.children.length > 35) {
         removeElementGracefully(container.firstChild);
     }
 
-    // Автоматическая плавная прокрутка к последнему сообщению
     setTimeout(() => {
         window.scrollTo({
             top: document.body.scrollHeight,
@@ -113,13 +154,12 @@ ws.onmessage = function(event) {
         });
     }, 50);
 
-    // Автоматическое сгорание по таймеру
     if (fadeTimeoutMs > 0) {
         setTimeout(() => {
             removeElementGracefully(box);
         }, fadeTimeoutMs);
     }
-};
+}
 
 function markDeleted(el) {
     const textEl = el.querySelector(".text-content");
@@ -160,3 +200,6 @@ function escapeHTML(str) {
         tag => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[tag] || tag)
     );
 }
+
+// Запускаем асинхронный сокет-клиент
+connectWebSocket();
