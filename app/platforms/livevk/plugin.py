@@ -1,4 +1,6 @@
 import json
+import re
+import urllib.parse
 import httpx
 from app.plugins.base import BasePlugin
 from app.auth.token_store import get_token, set_token
@@ -7,12 +9,20 @@ from app.utils.logger import logger
 from app.utils import http_client
 
 
+def _clean_header_value(val: str) -> str:
+    if not val:
+        return ""
+    return str(val).replace("\r", "").replace("\n", " ").strip()
+
+
 class LiveVKPlugin(BasePlugin):
     def __init__(self, config=None):
         super().__init__(config)
         self.api_base = "https://api.live.vkvideo.ru/v1"
         self._last_real_id = None
         self._sent_messages_cache = []
+        self._working_chat_url = None
+        self._cached_owner_id = None
 
         from app.platforms.livevk.chat import LiveVKChatClient
         self.chat_client = LiveVKChatClient(self)
@@ -57,6 +67,10 @@ class LiveVKPlugin(BasePlugin):
         return config_token
 
     @property
+    def raw_token_config(self) -> str:
+        return self.config.get("token", "").strip() or self.token_data.get("access_token", "")
+
+    @property
     def client_id(self):
         config_token = self.config.get("token", "").strip()
 
@@ -83,8 +97,9 @@ class LiveVKPlugin(BasePlugin):
 
     @property
     def owner_id(self) -> str:
-        """Извлекает ID или имя канала VK Видео из поля ввода или прямой ссылки https://live.vkvideo.ru/username."""
         raw = self.config.get("owner_id", "").strip() or self.config.get("channel", "").strip()
+        if not raw:
+            raw = self._cached_owner_id or self.token_data.get("owner_id") or self.token_data.get("broadcaster_name") or ""
         if not raw:
             return ""
         if "live.vkvideo.ru/" in raw:
@@ -99,13 +114,88 @@ class LiveVKPlugin(BasePlugin):
 
     @property
     def headers(self):
-        headers = {
-            "Authorization": f"Bearer {self.token}",
+        hdrs = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            "Accept": "application/json",
+            "X-App": "streams_web"
         }
+        active_token = self.token
+        raw_cfg = self.raw_token_config
+
+        if active_token:
+            hdrs["Authorization"] = f"Bearer {_clean_header_value(active_token)}"
+
+        if token_parser.is_cookie_format(raw_cfg):
+            hdrs["Cookie"] = _clean_header_value(token_parser.parse_any_cookie_format(raw_cfg))
+
         active_client_id = self.client_id
         if active_client_id:
-            headers["X-From-Id"] = active_client_id
-        return headers
+            hdrs["X-From-Id"] = _clean_header_value(active_client_id)
+
+        return hdrs
+
+    async def _auto_fetch_user_profile(self) -> str:
+        if self._cached_owner_id:
+            return self._cached_owner_id
+
+        raw_cfg = self.raw_token_config
+        if raw_cfg:
+            unquoted_cfg = urllib.parse.unquote(raw_cfg)
+            m_nick = (
+                re.search(r'"nick"\s*:\s*"([^"]+)"', unquoted_cfg, re.IGNORECASE) or
+                re.search(r'"displayName"\s*:\s*"([^"]+)"', unquoted_cfg, re.IGNORECASE) or
+                re.search(r'"owner_id"\s*:\s*"([^"]+)"', unquoted_cfg, re.IGNORECASE) or
+                re.search(r'owner_id=([^;]+)', unquoted_cfg, re.IGNORECASE)
+            )
+            if m_nick:
+                extracted = m_nick.group(1).strip().lower()
+                if extracted and extracted not in ("null", "undefined", "true", "false"):
+                    self._cached_owner_id = extracted
+                    self.config["owner_id"] = extracted
+                    from app.auth.token_store import set_token
+                    tdata = self.token_data
+                    tdata["owner_id"] = extracted
+                    set_token("livevk", tdata)
+                    logger.info(f"VK Live: Автоматически извлечен Owner ID из кук: '{extracted}'")
+                    return extracted
+
+        urls = [
+            f"{self.api_base}/user/me",
+            f"{self.api_base}/user",
+            f"{self.api_base}/blog/me",
+            f"{self.api_base}/channel/me",
+            f"{self.api_base}/channel"
+        ]
+
+        try:
+            async with http_client.create_client(timeout=10.0) as client:
+                for url in urls:
+                    resp = await client.get(url, headers=self.headers)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        if isinstance(data, dict):
+                            nick = (
+                                data.get("nick") or
+                                data.get("displayName") or
+                                data.get("blog", {}).get("nick") or
+                                data.get("channel", {}).get("id") or
+                                data.get("id") or
+                                (data.get("data", {}).get("nick") if isinstance(data.get("data"), dict) else None)
+                            )
+                            if nick:
+                                nick_str = str(nick).lower()
+                                self._cached_owner_id = nick_str
+                                self.config["owner_id"] = nick_str
+                                from app.auth.token_store import set_token
+                                tdata = self.token_data
+                                tdata["owner_id"] = nick_str
+                                set_token("livevk", tdata)
+                                logger.info(f"VK Live: Автоматически определен Owner ID через API: '{nick_str}'")
+                                return nick_str
+        except Exception as e:
+            logger.debug(f"VK Live: не удалось автоматически получить профиль: {e!r}")
+
+        return ""
 
     async def get_status(self):
         status = {
@@ -115,24 +205,46 @@ class LiveVKPlugin(BasePlugin):
             "game": "",
             "needs_publish": False
         }
+
+        if not self.owner_id:
+            await self._auto_fetch_user_profile()
+
         if not self.owner_id:
             return status
 
         try:
             async with http_client.create_client(timeout=10.0) as client:
                 url = f"{self.api_base}/blog/{self.owner_id}/public_video_stream"
-                resp = await client.get(url)
+                resp = await client.get(url, headers=self.headers)
 
                 if resp.status_code == 200:
                     data = resp.json()
-                    is_live = data.get("isOnline", False)
-                    title = data.get("title") or ""
+                    stream_data = data.get("data")
+                    has_active_stream = (isinstance(stream_data, list) and len(stream_data) > 0) or (isinstance(stream_data, dict) and stream_data)
 
+                    is_live = bool(
+                        has_active_stream or
+                        data.get("isOnline") or
+                        data.get("is_online") or
+                        data.get("isLive") or
+                        data.get("status") in ("live", "active", "started", "online")
+                    )
+
+                    title = data.get("title") or ""
                     category_data = data.get("category") or {}
                     game = category_data.get("title") or ""
-
                     count_data = data.get("count") or {}
                     viewers = count_data.get("viewers") or 0
+
+                    if has_active_stream:
+                        first_s = stream_data[0] if isinstance(stream_data, list) else stream_data
+                        if isinstance(first_s, dict):
+                            if not title:
+                                title = first_s.get("title") or ""
+                            if not game:
+                                game = first_s.get("category", {}).get("title") or ""
+                            if not viewers:
+                                viewers = first_s.get("count", {}).get("viewers") or first_s.get("viewers") or 0
 
                     status.update({
                         "is_live": is_live,
@@ -190,6 +302,8 @@ class LiveVKPlugin(BasePlugin):
         if not self.token:
             return "VK Live: Нет токена авторизации. Скопируйте куки или Local Storage VK!"
         if not self.owner_id:
+            await self._auto_fetch_user_profile()
+        if not self.owner_id:
             return "VK Live: Не задан Owner ID (ID или имя канала)"
 
         try:
@@ -200,6 +314,8 @@ class LiveVKPlugin(BasePlugin):
     async def set_game(self, game: str) -> str:
         if not self.token:
             return "VK Live: Нет токена авторизации. Скопируйте куки или Local Storage VK!"
+        if not self.owner_id:
+            await self._auto_fetch_user_profile()
         if not self.owner_id:
             return "VK Live: Не задан Owner ID (ID или имя канала)"
 
@@ -230,6 +346,8 @@ class LiveVKPlugin(BasePlugin):
         if not self.token:
             return "VK Live: Нет токена авторизации"
         if not self.owner_id:
+            await self._auto_fetch_user_profile()
+        if not self.owner_id:
             return "VK Live: Не задан Owner ID"
 
         try:
@@ -258,10 +376,13 @@ class LiveVKPlugin(BasePlugin):
         if cached_name:
             return cached_name
 
+        if not self.owner_id:
+            await self._auto_fetch_user_profile()
+
         try:
             async with http_client.create_client(timeout=10.0) as client:
                 url = f"{self.api_base}/blog/{self.owner_id}/public_video_stream"
-                resp = await client.get(url)
+                resp = await client.get(url, headers=self.headers)
                 if resp.status_code == 200:
                     data = resp.json()
                     author_nick = (
@@ -280,50 +401,7 @@ class LiveVKPlugin(BasePlugin):
         return self.owner_id
 
     async def send_chat_message(self, text: str, reply_parent_msg_id: str = None) -> bool:
-        if not self.token:
-            return False
-
-        try:
-            self._sent_messages_cache.append(text)
-            if len(self._sent_messages_cache) > 20:
-                self._sent_messages_cache.pop(0)
-
-            payload_text = json.dumps([text, "unstyled", []], ensure_ascii=False)
-            blocks = [
-                {
-                    "type": "text",
-                    "content": payload_text,
-                    "modificator": ""
-                },
-                {
-                    "type": "text",
-                    "content": "",
-                    "modificator": "BLOCK_END"
-                }
-            ]
-            payload_data = json.dumps(blocks, ensure_ascii=False)
-
-            headers = {
-                "Authorization": f"Bearer {self.token}",
-                "X-From-Id": self.client_id,
-                "X-App": "streams_web",
-                "Content-Type": "application/x-www-form-urlencoded"
-            }
-
-            async with http_client.create_client() as client:
-                url = f"{self.api_base}/channel/{self.owner_id}/stream/slot/default/chat"
-                resp = await client.post(url, headers=headers, data={"data": payload_data})
-                if resp.status_code in (200, 201):
-                    data = resp.json()
-                    msg_id = data.get("id")
-                    if msg_id:
-                        self._last_real_id = str(msg_id)
-                    return True
-                else:
-                    logger.error(f"VK Live Chat: ошибка отправки сообщения (HTTP {resp.status_code}): {resp.text}")
-        except Exception as e:
-            logger.error(f"VK Live Chat: исключение при отправке сообщения: {e!r}")
-        return False
+        return await self.chat_client.send_message(text, reply_to_id=reply_parent_msg_id)
 
     def register_sent_echo(self, echo_id: str):
         if self._last_real_id:
@@ -336,3 +414,16 @@ class LiveVKPlugin(BasePlugin):
                     "new_id": self._last_real_id
                 })
             self._last_real_id = None
+
+    async def ban_chat_user(self, user_id: str, reason: str = "", duration: int = None) -> bool:
+        if not self.token:
+            return False
+        if duration:
+            return await self.chat_client.mute_user(user_id, duration_seconds=duration, reason=reason)
+        return await self.chat_client.ban_user(user_id, reason=reason)
+
+    async def delete_chat_message(self, message_id: str) -> bool:
+        return await self.chat_client.delete_message(message_id)
+
+    async def pin_chat_message(self, message_id: str, duration: int = None) -> bool:
+        return await self.chat_client.pin_message(message_id)

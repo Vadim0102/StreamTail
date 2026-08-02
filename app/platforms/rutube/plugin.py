@@ -3,6 +3,7 @@ import json
 import random
 import httpx
 from app.plugins.base import BasePlugin
+from app.auth.token_store import get_token, set_token
 from app.utils.logger import logger
 from app.utils import token_parser
 from app.utils import http_client
@@ -13,6 +14,9 @@ class RutubePlugin(BasePlugin):
         super().__init__(config)
         self._last_real_id = None
         self._cached_user_login = None
+        self._cached_channel_id = None
+        self._auto_broadcast_id = ""
+        self._resolved_numeric_id = ""
 
         from app.platforms.rutube.chat import RutubeChatClient
         self.chat_client = RutubeChatClient(self)
@@ -31,8 +35,14 @@ class RutubePlugin(BasePlugin):
         return img
 
     @property
+    def token_data(self) -> dict:
+        return get_token("rutube") or {}
+
+    @property
     def channel_id(self) -> str:
         raw = self.config.get("channel_id", "").strip() or self.config.get("channel", "").strip()
+        if not raw:
+            raw = self._cached_channel_id or self.token_data.get("channel_id") or ""
         if not raw:
             return ""
         if "rutube.ru/" in raw:
@@ -40,6 +50,10 @@ class RutubePlugin(BasePlugin):
                 raw = raw.split("/channel/")[-1].split("/")[0]
             elif "/person/" in raw:
                 raw = raw.split("/person/")[-1].split("/")[0]
+            elif "/plp/" in raw:
+                raw = raw.split("/plp/")[-1].split("/")[0]
+            elif "/u/" in raw:
+                raw = raw.split("/u/")[-1].split("/")[0]
             elif "/video/" in raw:
                 parts = [p for p in raw.split("/video/")[-1].strip("/").split("/") if p]
                 if parts[0] == "person" and len(parts) > 1:
@@ -62,6 +76,8 @@ class RutubePlugin(BasePlugin):
         if "rutube.ru/" in raw:
             if "/video/" in raw:
                 raw = raw.split("/video/")[-1].rstrip("/").split("/")[-1]
+        if not raw:
+            raw = self._auto_broadcast_id
         return raw.strip()
 
     @property
@@ -85,15 +101,84 @@ class RutubePlugin(BasePlugin):
                 hdrs["Authorization"] = f"Token {self.token}"
         return hdrs
 
-    async def _fetch_channel_html(self) -> str:
+    async def _auto_fetch_user_profile(self) -> str:
+        if self._cached_channel_id:
+            return self._cached_channel_id
+
+        raw_token = self.token
+        if raw_token:
+            m_id = (
+                re.search(r'person_id[":=]+(\d+)', raw_token, re.IGNORECASE) or
+                re.search(r'channel_id[":=]+(\d+)', raw_token, re.IGNORECASE) or
+                re.search(r'user_id[":=]+(\d+)', raw_token, re.IGNORECASE)
+            )
+            if m_id:
+                cid = m_id.group(1).strip()
+                self._cached_channel_id = cid
+                tdata = self.token_data
+                tdata["channel_id"] = cid
+                set_token("rutube", tdata)
+                logger.info(f"RUTUBE: Автоматически извлечен ID канала из кук: '{cid}'")
+                return cid
+
+        if self.token:
+            try:
+                async with http_client.create_client(timeout=10.0) as client:
+                    url = "https://rutube.ru/api/v3/accounts/visitor/?client=wdp"
+                    resp = await client.get(url, headers=self.headers)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        cid = data.get("person_id") or data.get("id") or data.get("channel_id")
+                        if cid:
+                            self._cached_channel_id = str(cid)
+                            tdata = self.token_data
+                            tdata["channel_id"] = str(cid)
+                            set_token("rutube", tdata)
+                            logger.info(f"RUTUBE: Автоматически определен ID канала через API: '{cid}'")
+                            return str(cid)
+            except Exception as e:
+                logger.debug(f"RUTUBE: Ошибка вызова visitor API: {e!r}")
+
+            try:
+                async with http_client.create_client(timeout=10.0) as client:
+                    url = "https://studio.rutube.ru/api/v2/video/stream/"
+                    resp = await client.get(url, headers=self.headers)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        results = data.get("results", []) if isinstance(data, dict) else data
+                        if isinstance(results, list) and len(results) > 0:
+                            first = results[0]
+                            stream_id = str(first.get("id") or first.get("video") or "")
+                            if stream_id:
+                                self._auto_broadcast_id = stream_id
+
+                            cid = first.get("channel_id") or first.get("author", {}).get("id")
+                            if cid:
+                                self._cached_channel_id = str(cid)
+                                return str(cid)
+            except Exception as e:
+                logger.debug(f"RUTUBE: Ошибка вызова Studio Stream API: {e!r}")
+
+        return ""
+
+    async def _resolve_numeric_channel_id(self) -> str:
+        if not self.channel_id:
+            await self._auto_fetch_user_profile()
+
         owner = self.channel_id
         if not owner:
             return ""
-
-        urls = []
         if owner.isdigit():
-            urls.append(f"https://rutube.ru/channel/{owner}/")
-        urls.append(f"https://rutube.ru/video/person/{owner}/")
+            return owner
+        if self._resolved_numeric_id:
+            return self._resolved_numeric_id
+
+        urls = [
+            f"https://rutube.ru/channel/{owner}/",
+            f"https://rutube.ru/u/{owner}/",
+            f"https://rutube.ru/plp/{owner}/",
+            f"https://rutube.ru/video/person/{owner}/"
+        ]
 
         async with http_client.create_client(timeout=10.0) as client:
             for url in urls:
@@ -101,46 +186,75 @@ class RutubePlugin(BasePlugin):
                     resp = await client.get(url, headers={
                         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
                     })
-                    if resp.status_code == 200 and "window.reduxState" in resp.text:
-                        return resp.text
+                    if resp.status_code == 200:
+                        m_person = re.search(r'"personId"\s*:\s*(\d+)', resp.text) or \
+                                   re.search(r'/api/video/person/(\d+)', resp.text) or \
+                                   re.search(r'"author"\s*:\s*\{\s*"id"\s*:\s*(\d+)', resp.text)
+                        if m_person:
+                            self._resolved_numeric_id = m_person.group(1)
+                            return self._resolved_numeric_id
+
+                        m_stream = re.search(r'"id"\s*:\s*"([a-f0-9]{32})"', resp.text) or \
+                                   re.search(r'/video/([a-f0-9]{32})', resp.text)
+                        if m_stream and not self._auto_broadcast_id:
+                            self._auto_broadcast_id = m_stream.group(1)
                 except Exception:
                     pass
-        return ""
 
-    def _parse_streams_from_html(self, html: str) -> list:
-        if not html:
-            return []
+        return owner
 
-        match = re.search(r"window\.reduxState\s*=\s*(\{.+?\})\s*;?\s*</script>", html, re.DOTALL)
-        if not match:
-            return []
-
-        json_str = match.group(1)
-        json_str_cleaned = re.sub(r'\\x([0-9a-fA-F]{2})', lambda m: chr(int(m.group(1), 16)), json_str)
+    async def get_last_stream_settings(self) -> dict:
+        """Получает параметры самого последнего стрима с сервера RUTUBE."""
+        if not self.token:
+            return {"found": False, "error": "Требуются куки или API токен"}
 
         try:
-            data = json.loads(json_str_cleaned, strict=False)
-            queries = data.get("api", {}).get("queries", {})
+            async with http_client.create_client(timeout=10.0) as client:
+                resp = await client.get("https://studio.rutube.ru/api/v2/video/stream/", headers=self.headers)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    results = data.get("results", []) if isinstance(data, dict) else data
+                    if isinstance(results, list) and results:
+                        last = results[0]
+                        b_id = str(last.get("id") or last.get("video") or "")
 
-            broadcasts = []
-            for query_key, query_val in queries.items():
-                if "streams(" in query_key:
-                    results = query_val.get("data", {}).get("results", [])
-                    for stream in results:
-                        if isinstance(stream, dict):
-                            broadcasts.append({
-                                "id": str(stream.get("id")),
-                                "title": stream.get("title") or "Без названия",
-                                "game": stream.get("category", {}).get("name") or "Разное",
-                                "is_live": stream.get("is_livestream", False)
-                            })
-            return broadcasts
+                        if b_id:
+                            detail_resp = await client.get(f"https://studio.rutube.ru/api/v2/video/stream/{b_id}/", headers=self.headers)
+                            if detail_resp.status_code == 200:
+                                d_data = detail_resp.json()
+                                cat_val = d_data.get("category")
+                                cat_id = cat_val.get("id") if isinstance(cat_val, dict) else cat_val
+                                return {
+                                    "found": True,
+                                    "broadcast_id": b_id,
+                                    "title": d_data.get("title", ""),
+                                    "description": d_data.get("description", ""),
+                                    "category_id": cat_id or 22,
+                                    "is_adult": d_data.get("is_adult", False),
+                                    "is_hidden": d_data.get("is_hidden", False)
+                                }
         except Exception as e:
-            logger.debug(f"RUTUBE HTML Parser: Ошибка декодирования ReduxState: {e!r}")
+            logger.debug(f"RUTUBE: Ошибка получения настроек последнего стрима: {e!r}")
+        return {"found": False}
 
-        return []
+    async def edit_stream_details(self, broadcast_id: str, title: str = None, category_id: int = None, description: str = None, is_adult: bool = None, is_hidden: bool = None) -> str:
+        """Редактирует параметры существующего стрима на RUTUBE."""
+        if not self.token:
+            return "RUTUBE: Нет токена авторизации"
 
-    # ── Чтение статуса ────────────────────────────────────────────────────────
+        kwargs = {}
+        if title is not None:
+            kwargs["title"] = title
+        if category_id is not None:
+            kwargs["category"] = category_id
+        if description is not None:
+            kwargs["description"] = description
+        if is_adult is not None:
+            kwargs["is_adult"] = is_adult
+        if is_hidden is not None:
+            kwargs["is_hidden"] = is_hidden
+
+        return await self._update_stream_info(broadcast_id, **kwargs)
 
     async def get_status(self):
         status = {
@@ -154,6 +268,10 @@ class RutubePlugin(BasePlugin):
             "needs_publish": False,
             "can_stop": False
         }
+
+        if not self.channel_id and not self.broadcast_id:
+            await self._auto_fetch_user_profile()
+
         if not self.channel_id and not self.broadcast_id:
             return status
 
@@ -169,9 +287,13 @@ class RutubePlugin(BasePlugin):
                     likes = 0
                     dislikes = 0
                     if vote_resp.status_code == 200:
-                        vote_data = vote_resp.json()
-                        likes = vote_data.get("positive", 0)
-                        dislikes = vote_data.get("negative", 0)
+                        try:
+                            vote_data = vote_resp.json()
+                            if isinstance(vote_data, dict):
+                                likes = vote_data.get("positive", 0)
+                                dislikes = vote_data.get("negative", 0)
+                        except Exception:
+                            pass
 
                     if resp.status_code == 200:
                         stream_data = resp.json()
@@ -199,9 +321,10 @@ class RutubePlugin(BasePlugin):
                             category_name = category_val.get("name", "Разное")
 
                         viewers = 0
-                        if is_live and self.channel_id:
+                        numeric_id = await self._resolve_numeric_channel_id()
+                        if is_live and numeric_id:
                             try:
-                                url_person = f"https://rutube.ru/api/video/person/{self.channel_id}/"
+                                url_person = f"https://rutube.ru/api/video/person/{numeric_id}/"
                                 person_resp = await client.get(url_person, headers=self.headers)
                                 if person_resp.status_code == 200:
                                     results = person_resp.json().get("results", [])
@@ -229,74 +352,6 @@ class RutubePlugin(BasePlugin):
             except Exception as e:
                 logger.debug(f"RUTUBE Studio API: ошибка опроса broadcast_id {self.broadcast_id}: {e!r}")
 
-            try:
-                async with http_client.create_client(timeout=10.0) as client:
-                    url = f"https://rutube.ru/api/video/private/{self.broadcast_id}/"
-                    resp = await client.get(url)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        is_live = data.get("is_live", False) or data.get("is_online", False)
-                        status.update({
-                            "is_live": is_live,
-                            "viewers": data.get("viewers_count", 0),
-                            "title": data.get("title", ""),
-                            "game": data.get("category", {}).get("name", "Разное") if isinstance(data.get("category"), dict) else "Разное"
-                        })
-                        return status
-            except (httpx.RemoteProtocolError, httpx.ReadError) as e:
-                logger.debug(f"RUTUBE Public API: мягкий сброс соединения сервером: {e!r}")
-            except Exception as e:
-                logger.debug(f"RUTUBE Public API: ошибка опроса {self.broadcast_id}: {e!r}")
-
-        if self.channel_id:
-            try:
-                html = await self._fetch_channel_html()
-                broadcasts = self._parse_streams_from_html(html)
-
-                if broadcasts:
-                    target_id = self.broadcast_id
-                    target_stream = None
-
-                    if target_id:
-                        for b in broadcasts:
-                            if b["id"] == str(target_id):
-                                target_stream = b
-                                break
-
-                    if not target_stream:
-                        for b in broadcasts:
-                            if b["is_live"]:
-                                target_stream = b
-                                break
-
-                    if target_stream:
-                        status.update({
-                            "is_live": target_stream["is_live"],
-                            "title": target_stream["title"],
-                            "game": target_stream["game"]
-                        })
-                        return status
-
-                async with http_client.create_client(timeout=10.0) as client:
-                    url = f"https://rutube.ru/api/video/person/{self.channel_id}/"
-                    resp = await client.get(url, headers=self.headers)
-                    if resp.status_code == 200:
-                        results = resp.json().get("results", [])
-                        for item in results:
-                            if isinstance(item, dict):
-                                is_stream = item.get("is_live", False) or item.get("is_online", False) or "stream" in str(
-                                    item.get("category", {}).get("short_name", "")).lower()
-                                if is_stream:
-                                    status.update({
-                                        "is_live": item.get("is_live", False) or item.get("is_online", False),
-                                        "viewers": item.get("viewers_count", 0),
-                                        "title": item.get("title") or "",
-                                        "game": item.get("category", {}).get("name", "Разное") if isinstance(item.get("category"), dict) else "Разное"
-                                    })
-                                    return status
-            except Exception as e:
-                logger.error(f"RUTUBE: Ошибка get_status по каналу {self.channel_id}: {e!r}")
-
         return status
 
     async def get_broadcasts(self) -> list:
@@ -308,31 +363,21 @@ class RutubePlugin(BasePlugin):
                         data = resp.json()
                         results = data.get("results", []) if isinstance(data, dict) else data
                         if isinstance(results, list) and results:
-                            return [
+                            res_list = [
                                 {
                                     "id": str(item.get("id") or item.get("video")),
                                     "title": item.get("title", "Без названия"),
+                                    "description": item.get("description", ""),
                                     "status": item.get("stream_status", "offline")
                                 }
                                 for item in results
                             ]
+                            if res_list and not self._auto_broadcast_id:
+                                self._auto_broadcast_id = res_list[0]["id"]
+                            return res_list
             except Exception as ex:
                 logger.debug(f"RUTUBE Студия: Сбой получения приватного списка трансляций: {ex!r}")
 
-        try:
-            html = await self._fetch_channel_html()
-            broadcasts = self._parse_streams_from_html(html)
-            if broadcasts:
-                return [
-                    {
-                        "id": b["id"],
-                        "title": b["title"],
-                        "status": "live" if b["is_live"] else "offline"
-                    }
-                    for b in broadcasts
-                ]
-        except Exception as e:
-            logger.error(f"RUTUBE: Ошибка get_broadcasts: {e!r}")
         return []
 
     async def _update_stream_info(self, broadcast_id: str, **kwargs) -> str:
@@ -383,18 +428,8 @@ class RutubePlugin(BasePlugin):
         if not broadcast_id:
             broadcasts = await self.get_broadcasts()
             if not broadcasts:
-                return "RUTUBE: Активные трансляции не найдены (проверьте ID канала в настройках)"
-
-            target = None
-            for b in broadcasts:
-                if b.get("status") in ("live", "actual", "wait"):
-                    target = b
-                    break
-
-            broadcast_id = target["id"] if target else ""
-
-        if not broadcast_id:
-            return "RUTUBE: Не удалось определить активную трансляцию"
+                return "RUTUBE: Активные трансляции не найдены"
+            broadcast_id = broadcasts[0]["id"]
 
         return await self._update_stream_info(broadcast_id, title=title)
 
@@ -408,12 +443,17 @@ class RutubePlugin(BasePlugin):
                 cat_url = "https://rutube.ru/api/video/category/"
                 cat_resp = await client.get(cat_url)
                 if cat_resp.status_code == 200:
-                    categories_list = cat_resp.json()
-                    if isinstance(categories_list, list):
-                        for cat in categories_list:
-                            if game.lower() in cat.get("name", "").lower():
-                                category_id = cat.get("id")
-                                break
+                    raw_data = cat_resp.json()
+                    # Универсальное извлечение списка категорий независимо от структуры ответа
+                    categories_list = (
+                        raw_data if isinstance(raw_data, list)
+                        else raw_data.get("results", []) if isinstance(raw_data, dict)
+                        else []
+                    )
+                    for cat in categories_list:
+                        if isinstance(cat, dict) and game.lower() in cat.get("name", "").lower():
+                            category_id = cat.get("id")
+                            break
         except Exception as e:
             logger.debug(f"RUTUBE: Ошибка поиска категории: {e!r}")
 
@@ -425,38 +465,36 @@ class RutubePlugin(BasePlugin):
             broadcasts = await self.get_broadcasts()
             if not broadcasts:
                 return "RUTUBE: Трансляции не найдены"
-
-            target = None
-            for b in broadcasts:
-                if b.get("status") in ("live", "actual", "wait"):
-                    target = b
-                    break
-
-            broadcast_id = target["id"] if target else ""
-
-        if not broadcast_id:
-            return "RUTUBE: Не удалось определить активную трансляцию"
+            broadcast_id = broadcasts[0]["id"]
 
         return await self._update_stream_info(broadcast_id, category=category_id)
 
-    async def create_stream(self, title: str, game: str = "Видеоигры", description: str = "") -> dict:
+    async def create_stream(self, title: str, game: str = "22", description: str = "", is_adult: bool = False, is_hidden: bool = False) -> dict:
         if not self.token:
             return {"success": False, "error": "RUTUBE: Требуется API токен или Cookies"}
 
         category_id = 22
-        try:
-            async with http_client.create_client(timeout=10.0) as client:
-                cat_url = "https://rutube.ru/api/video/category/"
-                cat_resp = await client.get(cat_url)
-                if cat_resp.status_code == 200:
-                    categories_list = cat_resp.json()
-                    if isinstance(categories_list, list):
+        if str(game).isdigit():
+            category_id = int(game)
+        else:
+            try:
+                async with http_client.create_client(timeout=10.0) as client:
+                    cat_url = "https://rutube.ru/api/video/category/"
+                    cat_resp = await client.get(cat_url)
+                    if cat_resp.status_code == 200:
+                        raw_data = cat_resp.json()
+                        # Универсальное извлечение списка категорий независимо от структуры ответа
+                        categories_list = (
+                            raw_data if isinstance(raw_data, list)
+                            else raw_data.get("results", []) if isinstance(raw_data, dict)
+                            else []
+                        )
                         for cat in categories_list:
-                            if game.lower() in cat.get("name", "").lower():
+                            if isinstance(cat, dict) and game.lower() in cat.get("name", "").lower():
                                 category_id = cat.get("id")
                                 break
-        except Exception as e:
-            logger.debug(f"RUTUBE: Ошибка поиска категории стрима: {e!r}")
+            except Exception as e:
+                logger.debug(f"RUTUBE: Ошибка поиска категории стрима: {e!r}")
 
         headers = dict(self.headers)
         headers["Idempotency-Key"] = f'"{random.randint(10 ** 19, 10 ** 20 - 1)}"'
@@ -467,8 +505,8 @@ class RutubePlugin(BasePlugin):
             "title": title,
             "description": description,
             "category": int(category_id),
-            "is_adult": False,
-            "is_hidden": False
+            "is_adult": is_adult,
+            "is_hidden": is_hidden
         }
 
         try:
@@ -553,7 +591,7 @@ class RutubePlugin(BasePlugin):
         except Exception as e:
             return f"RUTUBE Исключение при завершении: {e!r}"
 
-    # ── Чат-слушатель и методы обмена ──
+    # ── Методы чата ──
 
     async def start_chat_listener(self):
         await self.chat_client.start()

@@ -2,32 +2,39 @@ import asyncio
 import json
 import ssl
 import time
+import inspect
+import re
+import httpx
 import websockets
+
 from app.core.schemas import ChatMessage, ChatAuthor
 from app.utils import http_client
 from app.utils.logger import logger
+from collections import OrderedDict
 
 
 class LiveVKChatClient:
-    """Асинхронный клиент чата VK Video Live / VK Play Live (Centrifugo WebSocket)."""
-
     def __init__(self, plugin):
         self.plugin = plugin
-        self._task = None
-        self._ping_task = None
-        self._running = False
+        self._chat_task = None
+        self._poll_task = None
+        self._chat_running = False
         self._ws = None
-        self._processed_msg_ids = set()
+        self._processed_msg_ids = OrderedDict()
+        self._max_processed_ids = 1000
+        self._smiles_db = {}
 
     async def start(self):
-        if self._running:
+        if self._chat_running:
             return
-        self._running = True
-        self._task = asyncio.create_task(self._websocket_loop())
-        logger.info("VK Live Chat: запущен фоновый WebSocket-слушатель (Centrifugo).")
+        self._chat_running = True
+        self._chat_task = asyncio.create_task(self._websocket_loop())
+        self._poll_task = asyncio.create_task(self._poll_chat_loop())
+        asyncio.create_task(self._load_initial_history())
+        logger.info("VK Live Chat: запущен гибридный сокет/HTTP-слушатель.")
 
     async def stop(self):
-        self._running = False
+        self._chat_running = False
         if self._ws:
             try:
                 await self._ws.close()
@@ -35,283 +42,760 @@ class LiveVKChatClient:
                 pass
             self._ws = None
 
-        if self._ping_task:
-            self._ping_task.cancel()
-            self._ping_task = None
+        if self._poll_task:
+            self._poll_task.cancel()
+            self._poll_task = None
 
-        if self._task:
-            self._task.cancel()
-            self._task = None
+        if self._chat_task:
+            self._chat_task.cancel()
+            self._chat_task = None
 
-        logger.info("VK Live Chat: WebSocket-слушатель остановлен.")
+        logger.info("VK Live Chat: сокет-слушатель остановлен.")
+
+    def _build_auth_headers(self) -> dict:
+        return self.plugin.headers
+
+    async def _ensure_owner_id(self) -> str:
+        if not self.plugin.owner_id:
+            await self.plugin._auto_fetch_user_profile()
+        return self.plugin.owner_id.lower()
+
+    async def _preload_smile_sets(self, owner: str):
+        """Предзагружает базу всех смайлов канала и глобальных наборов из VK Video Live v8 API."""
+        if not owner:
+            return
+        url = f"https://api.live.vkvideo.ru/v8/channel/{owner}/smile_sets"
+        try:
+            async with http_client.create_client(timeout=10.0) as client:
+                headers = dict(self._build_auth_headers())
+                resp = await client.get(url, headers=headers)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    smiles_map = data.get("data", {}).get("refs", {}).get("smiles", {})
+                    if smiles_map and isinstance(smiles_map, dict):
+                        self._smiles_db.update(smiles_map)
+                        logger.info(f"VK Live Chat: Предзагружена база смайлов ({len(smiles_map)} шт.).")
+
+                        urls_to_preload = []
+                        for s_id, s_info in smiles_map.items():
+                            if isinstance(s_info, dict):
+                                img_info = s_info.get("image", {})
+                                m_url = img_info.get("mediumUrl") or img_info.get("smallUrl")
+                                if m_url:
+                                    urls_to_preload.append(m_url)
+
+                        if urls_to_preload:
+                            asyncio.create_task(self._preload_emote_images(urls_to_preload[:40]))
+        except Exception as e:
+            logger.debug(f"VK Live Chat: ошибка предзагрузки smile_sets: {e!r}")
+
+    async def _preload_emote_images(self, urls: list[str]):
+        """Фоновая асинхронная загрузка картинок смайлов."""
+        try:
+            async with http_client.create_client(timeout=10.0) as client:
+                for url in urls:
+                    try:
+                        await client.get(url)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    async def send_message(self, text: str, reply_to_id: str | None = None) -> bool:
+        owner = await self._ensure_owner_id()
+        if not owner:
+            logger.error("VK Live Chat: не задан owner_id, отправка сообщения невозможна.")
+            return False
+
+        payload_data = json.dumps([
+            {"type": "text", "content": json.dumps([text, "unstyled", []], ensure_ascii=False), "modificator": ""},
+            {"type": "text", "content": "", "modificator": "BLOCK_END"}
+        ], ensure_ascii=False)
+        form = {"data": payload_data}
+        if reply_to_id:
+            form["reply_to_id"] = str(reply_to_id)
+
+        candidate_urls = [
+            f"https://api.live.vkvideo.ru/v1/blog/{owner}/public_video_stream/chat",
+            f"https://api.live.vkvideo.ru/v1/blog/{owner}/chat",
+            f"https://api.live.vkvideo.ru/v1/channel/{owner}/stream/slot/default/chat",
+            f"https://api.live.vkvideo.ru/v1/channel/{owner}/chat"
+        ]
+
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                headers = dict(self._build_auth_headers())
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+
+                for url in candidate_urls:
+                    try:
+                        resp = await client.post(url, headers=headers, data=form)
+                        if resp.status_code in (200, 201):
+                            logger.info(f"VK Live Chat: сообщение '{text}' успешно отправлено через {url}.")
+                            return True
+                        elif resp.status_code not in (404, 405):
+                            logger.error(f"VK Live Chat: отправка сообщения ({url}) вернула статус {resp.status_code}: {resp.text[:300]!r}")
+                            break
+                    except Exception as ex_single:
+                        logger.error(f"VK Live Chat: исключение при запросе к {url}: {ex_single!r}")
+                return False
+        except Exception as e:
+            logger.error(f"VK Live Chat: ошибка отправки сообщения: {e!r}")
+            return False
+
+    async def delete_message(self, message_id: str) -> bool:
+        owner = await self._ensure_owner_id()
+        if not owner:
+            logger.error("VK Live Chat: не задан owner_id, удаление сообщения невозможно.")
+            return False
+
+        url = f"https://api.live.vkvideo.ru/v1/blog/{owner}/public_video_stream/chat/{message_id}"
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.delete(url, headers=self._build_auth_headers())
+                if resp.status_code == 200:
+                    logger.debug(f"VK Live Chat: сообщение {message_id} удалено.")
+                    return True
+                logger.error(f"VK Live Chat: удаление сообщения {message_id} вернуло статус {resp.status_code}: {resp.text[:300]!r}")
+                return False
+        except Exception as e:
+            logger.error(f"VK Live Chat: ошибка удаления сообщения {message_id}: {e!r}")
+            return False
+
+    async def pin_message(self, message_id: str, kind: str = "permanent", reactable: bool = True) -> bool:
+        owner = await self._ensure_owner_id()
+        if not owner:
+            logger.error("VK Live Chat: не задан owner_id, закрепление невозможно.")
+            return False
+
+        form = {"kind": kind, "message_id": str(message_id), "reactable": "true" if reactable else "false"}
+        url = f"https://api.live.vkvideo.ru/v1/channel/{owner}/stream/slot/default/chat/pinned_message"
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                headers = dict(self._build_auth_headers())
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+                resp = await client.post(url, headers=headers, data=form)
+                if resp.status_code == 200:
+                    logger.debug(f"VK Live Chat: сообщение {message_id} закреплено.")
+                    return True
+                logger.error(f"VK Live Chat: закрепление сообщения {message_id} вернуло статус {resp.status_code}: {resp.text[:300]!r}")
+                return False
+        except Exception as e:
+            logger.error(f"VK Live Chat: ошибка закрепления сообщения {message_id}: {e!r}")
+            return False
+
+    async def unpin_message(self) -> bool:
+        owner = await self._ensure_owner_id()
+        if not owner:
+            logger.error("VK Live Chat: не задан owner_id, открепление невозможно.")
+            return False
+
+        url = f"https://api.live.vkvideo.ru/v1/channel/{owner}/stream/slot/default/chat/pinned_message"
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.delete(url, headers=self._build_auth_headers())
+                if resp.status_code == 200:
+                    logger.debug("VK Live Chat: закреплённое сообщение снято.")
+                    return True
+                logger.error(f"VK Live Chat: открепление вернуло статус {resp.status_code}: {resp.text[:300]!r}")
+                return False
+        except Exception as e:
+            logger.error(f"VK Live Chat: ошибка открепления: {e!r}")
+            return False
+
+    async def mute_user(self, user_id: str, duration_seconds: int | None = 600, reason: str = "") -> bool:
+        owner = await self._ensure_owner_id()
+        if not owner:
+            logger.error("VK Live Chat: не задан owner_id, мьют невозможен.")
+            return False
+
+        url = f"https://api.live.vkvideo.ru/v1/channel/{owner}/public_video_stream/ban/stream/slot/default"
+        form = {
+            "user_id": str(user_id),
+            "period": str(duration_seconds or 600),
+            "by_stream": "false",
+            "is_permanent": "false"
+        }
+
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                headers = dict(self._build_auth_headers())
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+                resp = await client.put(url, headers=headers, data=form)
+                if resp.status_code == 200:
+                    logger.info(f"VK Live Chat: пользователю {user_id} выдан таймаут на {duration_seconds}с.")
+                    return True
+                logger.error(f"VK Live Chat: мьют пользователя {user_id} вернул статус {resp.status_code}: {resp.text[:300]!r}")
+                return False
+        except Exception as e:
+            logger.error(f"VK Live Chat: ошибка mute_user: {e!r}")
+            return False
+
+    async def ban_user(self, user_id: str, reason: str = "") -> bool:
+        owner = await self._ensure_owner_id()
+        if not owner:
+            logger.error("VK Live Chat: не задан owner_id, бан невозможен.")
+            return False
+
+        url = f"https://api.live.vkvideo.ru/v1/channel/{owner}/public_video_stream/ban/stream/slot/default"
+        form = {
+            "user_id": str(user_id),
+            "is_permanent": "true",
+            "by_stream": "false",
+            "clean_messages": "true"
+        }
+
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                headers = dict(self._build_auth_headers())
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+                resp = await client.put(url, headers=headers, data=form)
+                if resp.status_code == 200:
+                    logger.info(f"VK Live Chat: пользователь {user_id} забанен перманентно.")
+                    return True
+                logger.error(f"VK Live Chat: бан пользователя {user_id} вернул статус {resp.status_code}: {resp.text[:300]!r}")
+                return False
+        except Exception as e:
+            logger.error(f"VK Live Chat: ошибка ban_user: {e!r}")
+            return False
+
+    async def unban_user(self, user_id: str) -> bool:
+        owner = await self._ensure_owner_id()
+        if not owner:
+            return False
+
+        url = f"https://api.live.vkvideo.ru/v1/channel/{owner}/public_video_stream/ban/stream/slot/default"
+        params = {
+            "by_stream": "false",
+            "user_id": str(user_id)
+        }
+
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.delete(url, headers=self._build_auth_headers(), params=params)
+                if resp.status_code == 200:
+                    logger.info(f"VK Live Chat: пользователь {user_id} разбанен.")
+                    return True
+                return False
+        except Exception as e:
+            logger.error(f"VK Live Chat: ошибка unban_user: {e!r}")
+            return False
+
+    async def _load_initial_history(self):
+        await asyncio.sleep(1)
+        owner = await self._ensure_owner_id()
+        if not owner:
+            return
+
+        asyncio.create_task(self._preload_smile_sets(owner))
+
+        logger.info("VK Live Chat: загрузка начальной истории чата...")
+        history_items = []
+
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                headers = dict(self._build_auth_headers())
+
+                endpoints = [
+                    f"https://api.live.vkvideo.ru/v1/blog/{owner}/public_video_stream/chat/messages",
+                    f"https://api.live.vkvideo.ru/v1/channel/{owner}/stream/slot/default/chat",
+                    f"https://api.live.vkvideo.ru/v1/channel/{owner}/chat/messages"
+                ]
+
+                for url in endpoints:
+                    try:
+                        resp = await client.get(url, headers=headers, params={"limit": 50})
+                        if resp.status_code == 200:
+                            res_json = resp.json()
+                            items = res_json.get("data") or res_json.get("items") or res_json.get("messages")
+                            if isinstance(items, list) and items:
+                                history_items = items
+                                logger.debug(f"VK Live Chat: Успешно загружена история ({len(items)} сообщ.) через {url}")
+                                break
+                    except Exception as e:
+                        logger.debug(f"VK Live Chat: Ошибка запроса истории через {url}: {e!r}")
+
+        except Exception as e:
+            logger.debug(f"VK Live Chat: Ошибка загрузки истории: {e!r}")
+
+        if history_items:
+            from app.core.service_container import container
+            bus = container.get("event_bus")
+            if bus:
+                for item in reversed(history_items):
+                    msg = self._parse_chat_message(item, is_history=True)
+                    if msg:
+                        bus.emit("chat.message_received", msg.to_dict())
+
+        from app.core.service_container import container
+        bus = container.get("event_bus")
+        if bus:
+            bus.emit("chat.history_loaded", {"platform": "livevk"})
+
+    async def _poll_chat_loop(self):
+        await asyncio.sleep(3)
+        while self._chat_running:
+            try:
+                owner = await self._ensure_owner_id()
+                if owner:
+                    await self._fetch_recent_chat_messages(owner)
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.debug(f"VK Live Chat: ошибка резервного опроса: {e!r}")
+                await asyncio.sleep(6)
+
+    async def _fetch_recent_chat_messages(self, owner: str):
+        endpoints = [
+            f"https://api.live.vkvideo.ru/v1/blog/{owner}/public_video_stream/chat/messages",
+            f"https://api.live.vkvideo.ru/v1/channel/{owner}/stream/slot/default/chat",
+            f"https://api.live.vkvideo.ru/v1/channel/{owner}/chat/messages"
+        ]
+
+        try:
+            async with http_client.create_client(timeout=8.0) as client:
+                headers = dict(self._build_auth_headers())
+                for url in endpoints:
+                    try:
+                        resp = await client.get(url, headers=headers, params={"limit": 20})
+                        if resp.status_code == 200:
+                            res_json = resp.json()
+                            items = res_json.get("data") or res_json.get("items") or res_json.get("messages")
+                            if isinstance(items, list) and items:
+                                from app.core.service_container import container
+                                bus = container.get("event_bus")
+                                if bus:
+                                    for item in reversed(items):
+                                        msg = self._parse_chat_message(item, is_history=False)
+                                        if msg:
+                                            bus.emit("chat.message_received", msg.to_dict())
+                                break
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    async def _fetch_global_ws_token(self, client: httpx.AsyncClient) -> str:
+        try:
+            resp = await client.get("https://api.live.vkvideo.ru/v1/app/config")
+            if resp.status_code == 200:
+                data = resp.json()
+                ws_obj = data.get("websocket") or data.get("data", {}).get("websocket") or {}
+                if isinstance(ws_obj, dict):
+                    tok = ws_obj.get("token") or ws_obj.get("wsToken")
+                    if tok and str(tok).startswith("ey") and len(str(tok)) > 50:
+                        logger.debug("VK Live Chat: Получен глобальный ws_token из /v1/app/config.")
+                        return str(tok).strip()
+        except Exception as e:
+            logger.debug(f"VK Live Chat: Ошибка при запросе /app/config: {e!r}")
+
+        try:
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            }
+            resp = await client.get("https://live.vkvideo.ru/", headers=headers)
+            if resp.status_code == 200:
+                html = resp.text
+                match = re.search(r'"websocket"\s*:\s*\{[^}]*"token"\s*:\s*"(ey[A-Za-z0-9_\-\.]{50,})"', html)
+                if not match:
+                    match = re.search(r'"token"\s*:\s*"(ey[A-Za-z0-9_\-\.]{50,})"', html)
+
+                if match:
+                    tok = match.group(1)
+                    logger.debug("VK Live Chat: Успешно спарсен глобальный ws_token из HTML live.vkvideo.ru.")
+                    return tok
+        except Exception as e:
+            logger.debug(f"VK Live Chat: Ошибка при парсинге HTML страницы: {e!r}")
+
+        return ""
+
+    async def _fetch_channel_chat_info(self) -> tuple[list[str], str]:
+        chat_channels = []
+        ws_token = ""
+
+        owner = await self._ensure_owner_id()
+        if not owner:
+            return [], ""
+
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                headers = dict(self._build_auth_headers())
+
+                ws_token = await self._fetch_global_ws_token(client)
+
+                url_chat_user = f"https://api.live.vkvideo.ru/v1/blog/{owner}/public_video_stream/chat/user/"
+                try:
+                    resp_cu = await client.get(url_chat_user, headers=headers)
+                    if resp_cu.status_code == 200:
+                        data_cu = resp_cu.json()
+                        ws_ch = data_cu.get("wsChatChannel") or data_cu.get("channel") or data_cu.get("channelId")
+                        if ws_ch:
+                            chat_channels.append(str(ws_ch))
+
+                        owner_id = data_cu.get("owner", {}).get("id")
+                        if owner_id:
+                            chat_channels.append(f"channel-chat:{owner_id}")
+                except Exception as e:
+                    logger.debug(f"VK Live Chat: Ошибка при запросе chat/user/: {e!r}")
+
+                urls_fallback = [
+                    f"https://api.live.vkvideo.ru/v1/blog/{owner}/public_video_stream",
+                    f"https://api.live.vkvideo.ru/v1/blog/{owner}",
+                    f"https://api.live.vkvideo.ru/v1/channel/{owner}"
+                ]
+                for url_f in urls_fallback:
+                    try:
+                        resp_f = await client.get(url_f, headers=headers)
+                        if resp_f.status_code == 200:
+                            data_f = resp_f.json()
+                            ch_val = (
+                                data_f.get("chatChannel") or
+                                data_f.get("chat", {}).get("channel") or
+                                data_f.get("channel", {}).get("chatChannel") or
+                                data_f.get("public_video_stream", {}).get("chatChannel")
+                            )
+                            if ch_val and str(ch_val) not in chat_channels:
+                                chat_channels.append(str(ch_val))
+
+                            owner_id = data_f.get("owner", {}).get("id") or data_f.get("id")
+                            if owner_id and f"channel-chat:{owner_id}" not in chat_channels:
+                                chat_channels.append(f"channel-chat:{owner_id}")
+                    except Exception:
+                        pass
+
+        except Exception as ex:
+            logger.debug(f"VK Live Chat: исключение в _fetch_channel_chat_info: {ex!r}")
+
+        logger.debug(f"VK Live Chat: топики={chat_channels}, ws_token={'получен' if ws_token else 'не получен'}.")
+        return chat_channels, ws_token
 
     async def _websocket_loop(self):
         backoff = 5
 
-        while self._running:
+        while self._chat_running:
             try:
-                owner_id = self.plugin.owner_id
-                if not owner_id:
+                owner = await self._ensure_owner_id()
+                if not owner:
                     await asyncio.sleep(5)
                     continue
 
-                ws_url, channel_id, token_val = await self._get_chat_connection_info(owner_id)
-                if not ws_url or not channel_id:
+                chat_channels, ws_token = await self._fetch_channel_chat_info()
+                if not chat_channels:
+                    logger.warning("VK Live Chat: не удалось определить Centrifugo-канал. Реконнект через 10с...")
+                    await asyncio.sleep(10)
+                    continue
+
+                if not ws_token:
+                    logger.warning("VK Live Chat: не удалось получить глобальный WebSocket JWT токен. Реконнект через 10с...")
                     await asyncio.sleep(10)
                     continue
 
                 ssl_context = ssl.create_default_context()
+                url = "wss://pubsub.live.vkvideo.ru/connection/websocket?cf_protocol_version=v2"
 
-                headers = {
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-                    "Origin": "https://live.vkvideo.ru"
+                ws_headers = {
+                    "Origin": "https://live.vkvideo.ru",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
                 }
 
-                import inspect
                 sig = inspect.signature(websockets.connect)
                 connect_kwargs = {}
                 if "additional_headers" in sig.parameters:
-                    connect_kwargs["additional_headers"] = headers
+                    connect_kwargs["additional_headers"] = ws_headers
                 else:
-                    connect_kwargs["extra_headers"] = headers
+                    connect_kwargs["extra_headers"] = ws_headers
 
                 proxy = http_client.get_proxy_settings()
                 if proxy:
-                    parsed_url = websockets.uri.parse_uri(ws_url)
+                    logger.debug(f"VK Live Chat: сокет туннелируется через прокси {proxy}")
                     sock = await asyncio.get_running_loop().run_in_executor(
-                        None, http_client.connect_via_proxy_sync, parsed_url.host, parsed_url.port or 443, proxy
+                        None, http_client.connect_via_proxy_sync, "pubsub.live.vkvideo.ru", 443, proxy
                     )
                     ws = await websockets.connect(
-                        ws_url,
+                        url,
                         sock=sock,
                         ssl=ssl_context,
-                        server_hostname=parsed_url.host,
+                        server_hostname="pubsub.live.vkvideo.ru",
+                        ping_interval=None,
+                        ping_timeout=None,
                         **connect_kwargs
                     )
                 else:
-                    ws = await websockets.connect(ws_url, ssl=ssl_context, **connect_kwargs)
+                    ws = await websockets.connect(
+                        url,
+                        ssl=ssl_context,
+                        ping_interval=None,
+                        ping_timeout=None,
+                        **connect_kwargs
+                    )
 
                 self._ws = ws
                 backoff = 5
 
-                await self._send_connect_and_subscribe(ws, channel_id, token_val)
+                connect_body = {
+                    "token": ws_token,
+                    "name": "js",
+                    "version": "3.6.2"
+                }
 
-                async for raw_msg in ws:
-                    if not self._running:
+                await ws.send(json.dumps({"id": 1, "connect": connect_body}))
+                logger.debug("VK Live Chat: Отправлен connect-фрейм с глобальным JWT.")
+
+                raw_connect_resp = await ws.recv()
+                if raw_connect_resp in ("{}", "[]"):
+                    raw_connect_resp = await ws.recv()
+
+                resp_data = json.loads(raw_connect_resp)
+                connect_resp = resp_data[0] if isinstance(resp_data, list) and resp_data else resp_data
+                logger.debug(f"VK Live Chat: Ответ сервера на connect: {connect_resp}")
+
+                if isinstance(connect_resp, dict) and "error" in connect_resp:
+                    logger.error(f"VK Live Chat: Ошибка авторизации Centrifugo: {connect_resp['error']}")
+                    await ws.close()
+                    await asyncio.sleep(5)
+                    continue
+
+                for idx, channel_name in enumerate(chat_channels, start=2):
+                    await ws.send(json.dumps({"id": idx, "subscribe": {"channel": channel_name}}))
+                    raw_sub_resp = await ws.recv()
+                    if raw_sub_resp in ("{}", "[]"):
+                        raw_sub_resp = await ws.recv()
+
+                    sub_data = json.loads(raw_sub_resp)
+                    sub_resp = sub_data[0] if isinstance(sub_data, list) and sub_data else sub_data
+                    logger.debug(f"VK Live Chat: Ответ сервера на подписку {channel_name}: {sub_resp}")
+
+                logger.info(f"VK Live Chat: Успешная подписка на Centrifugo-каналы {chat_channels}!")
+
+                async for raw_message in ws:
+                    if not self._chat_running:
                         break
-                    try:
-                        data = json.loads(raw_msg)
-                        self._handle_ws_message(data)
-                    except Exception as ex:
-                        logger.debug(f"VK Live Chat: ошибка разбора пакета: {ex!r}")
+
+                    # Ответ PONG ({}) на PING ({}) от сервера Centrifugo
+                    if raw_message == "{}":
+                        try:
+                            await ws.send("{}")
+                        except Exception:
+                            pass
+                        continue
+                    elif raw_message == "[]":
+                        continue
+
+                    logger.debug(f"VK Live Chat: получен сырой фрейм: {raw_message[:500]!r}")
+
+                    data = json.loads(raw_message)
+                    if isinstance(data, list):
+                        for item in data:
+                            await self._handle_websocket_message(item)
+                    elif isinstance(data, dict):
+                        await self._handle_websocket_message(data)
 
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.error(f"VK Live Chat: сбой сокета: {e!r}. Реконнект через {backoff}с...")
+                logger.error(f"VK Live Chat: сбой веб-сокета: {e!r}. Реконнект через {backoff}с...")
                 await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 60)
+                backoff = min(backoff * 2, 120)
             finally:
                 self._ws = None
 
-    async def _get_chat_connection_info(self, owner_id: str) -> tuple[str, str, str]:
-        """Получает параметры подключения к чату из публичного API VK Live."""
-        try:
-            async with http_client.create_client(timeout=10.0) as client:
-                url = f"https://api.live.vkvideo.ru/v1/blog/{owner_id}/public_video_stream"
-                resp = await client.get(url, headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-                })
-                if resp.status_code == 200:
-                    data = resp.json()
-                    chat_channel = (
-                        data.get("chatChannel") or
-                        data.get("chat", {}).get("channel") or
-                        data.get("channel", {}).get("chatChannel") or
-                        data.get("public_video_stream", {}).get("chatChannel")
-                    )
-                    ws_url = (
-                        data.get("webSocketUrl") or
-                        data.get("chat", {}).get("webSocketUrl") or
-                        "wss://pubsub.live.vkvideo.ru/connection/websocket"
-                    )
-                    token_val = data.get("chatToken") or data.get("chat", {}).get("token") or ""
+        if self._ws:
+            try:
+                await self._ws.close()
+            except Exception:
+                pass
+            self._ws = None
 
-                    author_nick = (
-                        data.get("author", {}).get("displayName") or
-                        data.get("author", {}).get("nick") or
-                        data.get("channel", {}).get("title")
-                    )
-                    if author_nick:
-                        tdata = self.plugin.token_data
-                        tdata["broadcaster_name"] = author_nick
-                        from app.auth.token_store import set_token
-                        set_token("livevk", tdata)
-
-                    if chat_channel:
-                        logger.info(f"VK Live Chat: успешно получен чат-канал {chat_channel} для {owner_id}")
-                        return ws_url, chat_channel, token_val
-                else:
-                    logger.warning(f"VK Live Chat: API ответил HTTP {resp.status_code} для канала {owner_id}")
-        except Exception as e:
-            logger.error(f"VK Live Chat: ошибка получения параметров чата для {owner_id}: {e!r}")
-        return "", "", ""
-
-    async def _send_connect_and_subscribe(self, ws, channel_id: str, token_val: str):
-        connect_req = {"id": 1, "connect": {}}
-        if token_val:
-            connect_req["connect"]["token"] = token_val
-
-        await ws.send(json.dumps(connect_req))
-        await asyncio.sleep(0.1)
-
-        sub_req = {
-            "id": 2,
-            "subscribe": {
-                "channel": channel_id
-            }
-        }
-        await ws.send(json.dumps(sub_req))
-
-    def _handle_ws_message(self, data: dict):
-        if not data or data == {}:
-            if self._ws:
-                asyncio.create_task(self._ws.send("{}"))
+    async def _handle_websocket_message(self, data: dict):
+        if not isinstance(data, dict):
             return
 
-        pubs = []
+        push_data = data.get("push")
+        if not push_data or not isinstance(push_data, dict):
+            return
 
-        if "push" in data and "pub" in data["push"]:
-            p = data["push"]["pub"].get("data")
-            if p:
-                pubs.append(p)
-        elif "result" in data:
-            res = data["result"]
-            if "pub" in res and "data" in res["pub"]:
-                p = res["pub"].get("data")
-                if p:
-                    pubs.append(p)
-            if "publications" in res and isinstance(res["publications"], list):
-                for pub_item in res["publications"]:
-                    p = pub_item.get("data")
-                    if p:
-                        pubs.append(p)
+        pub_obj = push_data.get("pub")
+        if not pub_obj or not isinstance(pub_obj, dict):
+            return
 
-        for pub_data in pubs:
+        pub_data = pub_obj.get("data")
+        if not pub_data:
+            return
+
+        msg = self._parse_chat_message(pub_data, is_history=False)
+        if msg:
+            logger.info(f"VK Live Chat: Новое live-сообщение от {msg.author.name}: '{msg.text}'")
+            from app.core.service_container import container
+            bus = container.get("event_bus")
+            if bus:
+                bus.emit("chat.message_received", msg.to_dict())
+
+    def _parse_chat_message(self, pub_data, is_history: bool = False) -> ChatMessage | None:
+        try:
+            if isinstance(pub_data, str):
+                try:
+                    pub_data = json.loads(pub_data)
+                except Exception:
+                    return None
+
             if not isinstance(pub_data, dict):
-                continue
+                return None
 
-            msg_type = pub_data.get("type")
-            payload = pub_data.get("data") or {}
+            if "data" in pub_data and isinstance(pub_data["data"], dict) and ("author" in pub_data["data"] or "id" in pub_data["data"]):
+                pub_data = pub_data["data"]
 
-            if msg_type in ("message", "chat_message") and isinstance(payload, dict):
-                self._process_chat_message(payload)
-            elif isinstance(pub_data, dict) and ("author" in pub_data or "user" in pub_data) and "data" in pub_data:
-                self._process_chat_message(pub_data)
+            author_data = pub_data.get("author") or pub_data.get("user") or pub_data.get("from") or {}
+            if isinstance(author_data, dict):
+                author_id = str(author_data.get("id", ""))
+                author_name = author_data.get("displayName") or author_data.get("name") or author_data.get("nick") or "User"
+                avatar_url = author_data.get("avatarUrl") or author_data.get("avatar")
+                is_owner = author_data.get("isOwner", False)
+                is_mod = author_data.get("isChannelModerator", False) or author_data.get("isChatModerator", False) or is_owner
+                raw_badges = author_data.get("badges", [])
+            else:
+                author_id = ""
+                author_name = str(author_data) if author_data else "User"
+                avatar_url = None
+                is_owner = False
+                is_mod = False
+                raw_badges = []
 
-    def _extract_text(self, data_list) -> str:
-        if isinstance(data_list, str):
-            return data_list.strip()
+            text_blocks = []
 
-        if not isinstance(data_list, list):
-            return ""
+            for direct_field in ("text", "content", "message", "body"):
+                val = pub_data.get(direct_field)
+                if isinstance(val, str) and val.strip():
+                    text_blocks.append(val.strip())
+                    break
 
-        text_parts = []
-        for block in data_list:
-            if not isinstance(block, dict):
-                continue
-            if block.get("type") == "text":
-                content = block.get("content", "")
-                if content:
-                    try:
-                        parsed_content = json.loads(content)
-                        if isinstance(parsed_content, list) and len(parsed_content) > 0:
-                            part = str(parsed_content[0]).strip()
-                            if part:
-                                text_parts.append(part)
-                        elif isinstance(parsed_content, str):
-                            text_parts.append(parsed_content.strip())
-                    except Exception:
-                        text_parts.append(str(content).strip())
+            if not text_blocks:
+                data_blocks = pub_data.get("data", [])
+                if isinstance(data_blocks, list):
+                    for block in data_blocks:
+                        if isinstance(block, dict):
+                            block_type = block.get("type", "")
 
-        return " ".join(text_parts).strip()
+                            # 1. Разбор блоков упоминания (mention)
+                            if block_type == "mention":
+                                m_name = block.get("displayName") or block.get("name") or block.get("nick") or ""
+                                if m_name:
+                                    formatted_mention = m_name if m_name.startswith("@") else f"@{m_name}"
+                                    text_blocks.append(formatted_mention)
+                                    continue
 
-    def _process_chat_message(self, payload: dict):
-        from app.core.service_container import container
-        bus = container.get("event_bus")
-        if not bus:
-            return
+                            # 2. Разбор блоков эмодзи / смайлов (smile, emoji, emote)
+                            elif block_type in ("smile", "emoji", "emote"):
+                                s_id = str(block.get("id") or "")
+                                s_name = block.get("name") or ""
+                                s_url = block.get("mediumUrl") or block.get("smallUrl") or block.get("largeUrl") or ""
 
-        msg_id = str(payload.get("id") or f"vk_{int(time.time() * 1000)}")
+                                # Если URL не пришел в сообщении, ищем его в предзагруженной базе канала
+                                if not s_url and s_id and s_id in self._smiles_db:
+                                    ref_info = self._smiles_db[s_id]
+                                    if isinstance(ref_info, dict):
+                                        s_name = s_name or ref_info.get("fullName") or ref_info.get("baseName") or "smile"
+                                        img_obj = ref_info.get("image", {})
+                                        if isinstance(img_obj, dict):
+                                            s_url = img_obj.get("mediumUrl") or img_obj.get("smallUrl") or img_obj.get("largeUrl") or ""
 
-        if msg_id in self._processed_msg_ids:
-            return
-        self._processed_msg_ids.add(msg_id)
-        if len(self._processed_msg_ids) > 1000:
-            self._processed_msg_ids.clear()
+                                if s_url:
+                                    s_name = s_name or "smile"
+                                    text_blocks.append(f'<img src="{s_url}" class="chat-emote" alt=":{s_name}:" title="{s_name}">')
+                                else:
+                                    text_blocks.append(f":{s_name or 'smile'}:")
+                                continue
 
-        raw_blocks = payload.get("data") or []
-        text = self._extract_text(raw_blocks)
-        if not text:
-            return
+                            # 3. Разбор блоков ссылок (link)
+                            elif block_type == "link":
+                                link_url = block.get("url") or block.get("content") or ""
+                                if link_url:
+                                    text_blocks.append(str(link_url).strip())
+                                    continue
 
-        author_data = payload.get("author") or payload.get("user") or {}
-        user_id = str(author_data.get("id") or "")
-        user_name = (
-            author_data.get("displayName") or
-            author_data.get("nick") or
-            author_data.get("name") or
-            "Anonymous"
-        )
-        avatar_url = author_data.get("avatarUrl")
+                            # 4. Разбор стандартного текста (text) и остальных элементов
+                            content_raw = block.get("content") or block.get("text") or block.get("val") or ""
+                            if content_raw:
+                                if isinstance(content_raw, str):
+                                    content_str = content_raw.strip()
+                                    if content_str.startswith("[") and content_str.endswith("]"):
+                                        try:
+                                            parsed_content = json.loads(content_str)
+                                            if isinstance(parsed_content, list) and parsed_content:
+                                                text_blocks.append(str(parsed_content[0]))
+                                            else:
+                                                text_blocks.append(content_str)
+                                        except Exception:
+                                            text_blocks.append(content_str)
+                                    else:
+                                        text_blocks.append(content_str)
+                                elif isinstance(content_raw, list) and content_raw:
+                                    text_blocks.append(str(content_raw[0]))
+                                else:
+                                    text_blocks.append(str(content_raw))
 
-        is_owner = author_data.get("isOwner", False)
-        if not is_owner and self.plugin.owner_id:
-            if user_id.lower() == self.plugin.owner_id.lower() or user_name.lower() == self.plugin.owner_id.lower():
-                is_owner = True
+                        elif isinstance(block, str) and block.strip():
+                            text_blocks.append(block.strip())
 
-        if is_owner and text in self.plugin._sent_messages_cache:
-            self.plugin._sent_messages_cache.remove(text)
-            logger.debug(f"VK Live Chat: Отфильтровано собственное дублирующее сообщение: '{text}'")
-            return
+                elif isinstance(data_blocks, str) and data_blocks.strip():
+                    text_blocks.append(data_blocks.strip())
 
-        is_mod = is_owner or author_data.get("isChatModerator", False) or author_data.get("isChannelModerator", False)
+            text = "".join(text_blocks).strip()
+            if not text:
+                return None
 
-        badges = []
-        if is_owner:
-            badges.append("owner")
-        elif is_mod:
-            badges.append("moderator")
+            created_at = pub_data.get("createdAt") or pub_data.get("created_at") or pub_data.get("timestamp")
+            try:
+                timestamp = int(created_at * 1000) if (created_at and float(created_at) < 10000000000) else (int(created_at) if created_at else int(time.time() * 1000))
+            except Exception:
+                timestamp = int(time.time() * 1000)
 
-        raw_badges = author_data.get("badges") or []
-        for b in raw_badges:
-            if isinstance(b, dict):
-                ach = b.get("achievement") or {}
-                if ach.get("name") == "subscriber" or ach.get("type") == "subscriber":
-                    badges.append("subscriber")
+            raw_id = pub_data.get("id") or pub_data.get("messageId") or pub_data.get("msgId")
+            if raw_id:
+                msg_id = str(raw_id)
+            else:
+                msg_id = f"vk_{author_id}_{hash(text)}_{timestamp}"
 
-        author = ChatAuthor(
-            id=user_id,
-            name=user_name,
-            avatar_url=avatar_url,
-            is_owner=is_owner,
-            is_mod=is_mod,
-            is_sub="subscriber" in badges,
-            badges=badges
-        )
+            if msg_id in self._processed_msg_ids:
+                return None
 
-        created_ts = payload.get("createdAt")
-        try:
-            timestamp = int(created_ts * 1000) if created_ts else int(time.time() * 1000)
-        except Exception:
-            timestamp = int(time.time() * 1000)
+            self._processed_msg_ids[msg_id] = True
+            if len(self._processed_msg_ids) > self._max_processed_ids:
+                self._processed_msg_ids.popitem(last=False)
 
-        chat_msg = ChatMessage(
-            id=msg_id,
-            platform="livevk",
-            author=author,
-            text=text,
-            timestamp=timestamp
-        )
+            badges_list = []
+            if isinstance(raw_badges, list):
+                for badge in raw_badges:
+                    if isinstance(badge, dict):
+                        ach = badge.get("achievement", {})
+                        if isinstance(ach, dict):
+                            ach_name = ach.get("name") or ach.get("type")
+                            if ach_name:
+                                badges_list.append(str(ach_name))
 
-        bus.emit("chat.message_received", chat_msg.to_dict())
+            if is_owner and "owner" not in badges_list:
+                badges_list.append("owner")
+            elif is_mod and "moderator" not in badges_list:
+                badges_list.append("moderator")
+
+            author = ChatAuthor(
+                id=author_id,
+                name=author_name,
+                avatar_url=avatar_url,
+                is_mod=is_mod,
+                is_owner=is_owner,
+                badges=badges_list
+            )
+
+            return ChatMessage(
+                id=msg_id,
+                platform="livevk",
+                author=author,
+                text=text,
+                timestamp=timestamp,
+                is_history=is_history
+            )
+        except Exception as e:
+            logger.error(f"VK Live Chat: ошибка разбора структуры сообщения: {e!r}")
+            return None

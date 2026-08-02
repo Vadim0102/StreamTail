@@ -15,6 +15,10 @@ class KickPlugin(BasePlugin):
         self._BASE = "https://kick.com/api/v1"
         self._BASE_V2 = "https://kick.com/api/v2"
         self._app_token = ""
+        self._last_real_id = None
+
+        from app.platforms.kick.chat import KickChatClient
+        self.chat_client = KickChatClient(self)
 
     def get_icon_image(self):
         from PIL import Image, ImageDraw
@@ -47,7 +51,6 @@ class KickPlugin(BasePlugin):
 
     @property
     def channel_slug(self) -> str:
-        """Извлекает никнейм Kick из имени или прямой ссылки https://kick.com/username."""
         raw = self.config.get("channel", "").strip()
         if not raw:
             return ""
@@ -326,3 +329,26 @@ class KickPlugin(BasePlugin):
 
     async def _fetch_user_login(self) -> str:
         return self.channel_slug
+
+    # ── Методы чата ──
+
+    async def start_chat_listener(self):
+        await self.chat_client.start()
+
+    async def stop_chat_listener(self):
+        await self.chat_client.stop()
+
+    async def send_chat_message(self, text: str, reply_parent_msg_id: str = None) -> bool:
+        return await self.chat_client.send_message(text, reply_parent_msg_id=reply_parent_msg_id)
+
+    def register_sent_echo(self, echo_id: str):
+        if self._last_real_id:
+            from app.core.service_container import container
+            bus = container.get("event_bus")
+            if bus:
+                bus.emit("chat.message_id_updated", {
+                    "platform": "kick",
+                    "old_id": echo_id,
+                    "new_id": self._last_real_id
+                })
+            self._last_real_id = None

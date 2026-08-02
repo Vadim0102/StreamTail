@@ -1,5 +1,7 @@
+import urllib.parse
 import httpx
 from app.utils.config import save_config
+from app.utils.logger import logger
 
 
 class GameService:
@@ -12,7 +14,7 @@ class GameService:
     def get_favorites(self) -> list:
         return self.favorites
 
-    def add_favorite(self, game_name: str):
+    def add_favorite(self, game_name: str) -> bool:
         if game_name and game_name not in self.favorites:
             self.favorites.append(game_name)
             if "favorites" not in self.config or not isinstance(self.config.get("favorites"), dict):
@@ -23,19 +25,26 @@ class GameService:
         return False
 
     async def search_games(self, query: str) -> list:
-        """Поиск игр через API Twitch (самая большая база игр)."""
+        """Поиск игр через API Twitch с безопасным экранированием спецсимволов."""
+        if not query or not query.strip():
+            return self.favorites
+
+        clean_query = query.strip()
         twitch_plugin = self.plugin_manager.get("twitch")
+
         if twitch_plugin and twitch_plugin.enabled and twitch_plugin.token:
             try:
-                async with httpx.AsyncClient(timeout=5) as client:
-                    url = f"https://api.twitch.tv/helix/search/categories?query={query}"
+                # Экранируем запрос для защиты от невалидных URL
+                encoded_query = urllib.parse.quote(clean_query)
+                url = f"https://api.twitch.tv/helix/search/categories?query={encoded_query}"
+
+                async with httpx.AsyncClient(timeout=5.0) as client:
                     resp = await client.get(url, headers=twitch_plugin.headers)
                     if resp.status_code == 200:
                         data = resp.json()
                         return [item["name"] for item in data.get("data", [])]
             except Exception as e:
-                from app.utils.logger import logger
-                logger.error(f"Ошибка поиска игр: {e}")
+                logger.error(f"GameService: Ошибка поиска игр через Twitch API: {e!r}")
 
         # Резервный поиск по локальному избранному
-        return [g for g in self.favorites if query.lower() in g.lower()]
+        return [g for g in self.favorites if clean_query.lower() in g.lower()]

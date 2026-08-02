@@ -8,6 +8,54 @@ from app.utils.logger import logger
 from app.core import __version__ as version
 
 
+def _replace_twitch_emotes(text: str, emotes_tag: str, extra_emotes_map: dict = None) -> str:
+    if not text:
+        return text
+
+    # 1. Замена официальных эмодзи Twitch по IRC-тегу emotes (пример: 25:0-4,12-16/1902:6-10)
+    if emotes_tag:
+        replacements = []
+        try:
+            for emote_group in emotes_tag.split("/"):
+                if ":" in emote_group:
+                    e_id, positions = emote_group.split(":", 1)
+                    for pos in positions.split(","):
+                        if "-" in pos:
+                            s_str, e_str = pos.split("-", 1)
+                            start, end = int(s_str), int(e_str)
+                            replacements.append((start, end, e_id))
+
+            # Сортируем позиции по убыванию начального индекса, чтобы замена не сдвигала символы
+            replacements.sort(key=lambda x: x[0], reverse=True)
+
+            for start, end, e_id in replacements:
+                if 0 <= start <= end < len(text):
+                    emote_code = text[start:end + 1]
+                    e_url = f"https://static-cdn.jtvnw.net/emoticons/v2/{e_id}/default/dark/2.0"
+                    img_tag = f'<img src="{e_url}" class="chat-emote" alt=":{emote_code}:" title="{emote_code}">'
+                    text = text[:start] + img_tag + text[end + 1:]
+        except Exception as e:
+            logger.debug(f"Twitch Chat: ошибка разбора IRC emotes tag: {e!r}")
+
+    # 2. Замена кастомных и глобальных смайлов (7TV / BetterTTV / FrankerFaceZ)
+    if extra_emotes_map:
+        words = text.split(" ")
+        new_words = []
+        for word in words:
+            clean_w = word.strip()
+            # Пропускаем уже сформированные HTML-теги <img>
+            if clean_w.startswith("<img") or clean_w.endswith(">"):
+                new_words.append(word)
+            elif clean_w in extra_emotes_map:
+                e_url = extra_emotes_map[clean_w]
+                new_words.append(f'<img src="{e_url}" class="chat-emote" alt=":{clean_w}:" title="{clean_w}">')
+            else:
+                new_words.append(word)
+        text = " ".join(new_words)
+
+    return text
+
+
 class TwitchIRCClient:
     def __init__(self, plugin):
         self.plugin = plugin
@@ -15,6 +63,7 @@ class TwitchIRCClient:
         self._chat_running = False
         self._writer = None
         self._sent_echoes = []
+        self._extra_emotes = {}
 
     def register_sent_echo(self, echo_id: str):
         self._sent_echoes.append(echo_id)
@@ -39,6 +88,78 @@ class TwitchIRCClient:
             self._chat_task.cancel()
             self._chat_task = None
         logger.info("Twitch Chat IRC: сокет-слушатель остановлен.")
+
+    async def _preload_all_emotes(self, channel_login: str):
+        """Параллельно загружает наборы 7TV, BetterTTV и FrankerFaceZ через asyncio.gather."""
+        if not channel_login:
+            return
+
+        async def fetch_7tv_global(client):
+            try:
+                resp = await client.get("https://7tv.io/v3/emote-sets/global")
+                if resp.status_code == 200:
+                    for e in resp.json().get("emotes", []):
+                        if isinstance(e, dict) and e.get("name") and e.get("id"):
+                            self._extra_emotes[e["name"]] = f"https://cdn.7tv.app/emote/{e['id']}/2x.webp"
+            except Exception as e:
+                logger.debug(f"7TV Global API: {e!r}")
+
+        async def fetch_7tv_channel(client):
+            try:
+                resp = await client.get(f"https://7tv.io/v3/users/twitch/{channel_login}")
+                if resp.status_code == 200:
+                    for e in resp.json().get("emote_set", {}).get("emotes", []):
+                        if isinstance(e, dict) and e.get("name") and e.get("id"):
+                            self._extra_emotes[e["name"]] = f"https://cdn.7tv.app/emote/{e['id']}/2x.webp"
+            except Exception as e:
+                logger.debug(f"7TV Channel API: {e!r}")
+
+        async def fetch_bttv(client):
+            try:
+                g_resp = await client.get("https://api.betterttv.net/3/cached/emotes/global")
+                if g_resp.status_code == 200:
+                    for e in g_resp.json():
+                        if isinstance(e, dict) and e.get("code") and e.get("id"):
+                            self._extra_emotes[e["code"]] = f"https://cdn.betterttv.net/emote/{e['id']}/2x.webp"
+
+                c_resp = await client.get(f"https://api.betterttv.net/3/cached/users/twitch/{channel_login}")
+                if c_resp.status_code == 200:
+                    c_data = c_resp.json()
+                    if isinstance(c_data, dict):
+                        for e in c_data.get("channelEmotes", []) + c_data.get("sharedEmotes", []):
+                            if isinstance(e, dict) and e.get("code") and e.get("id"):
+                                self._extra_emotes[e["code"]] = f"https://cdn.betterttv.net/emote/{e['id']}/2x.webp"
+            except Exception as e:
+                logger.debug(f"BTTV API: {e!r}")
+
+        async def fetch_ffz(client):
+            try:
+                resp = await client.get(f"https://api.frankersfacez.com/v1/room/{channel_login}")
+                if resp.status_code == 200:
+                    for _, s_data in resp.json().get("sets", {}).items():
+                        for e in s_data.get("emoticons", []):
+                            if isinstance(e, dict) and e.get("name"):
+                                url_str = e.get("urls", {}).get("2") or e.get("urls", {}).get("1") or ""
+                                if url_str:
+                                    if url_str.startswith("//"):
+                                        url_str = "https:" + url_str
+                                    self._extra_emotes[e["name"]] = url_str
+            except Exception as e:
+                logger.debug(f"FFZ API: {e!r}")
+
+        try:
+            async with http_client.create_client(timeout=8.0) as client:
+                # Все 4 источника кастомных смайлов запрашиваются одновременно!
+                await asyncio.gather(
+                    fetch_7tv_global(client),
+                    fetch_7tv_channel(client),
+                    fetch_bttv(client),
+                    fetch_ffz(client),
+                    return_exceptions=True
+                )
+                logger.info(f"Twitch Chat: Успешно загружено {len(self._extra_emotes)} кастомных смайлов.")
+        except Exception as e:
+            logger.debug(f"Twitch Chat: Ошибка предзагрузки смайлов: {e!r}")
 
     async def send_message(self, text: str, reply_parent_msg_id: str = None) -> bool:
         if self._writer and self._chat_running:
@@ -69,12 +190,13 @@ class TwitchIRCClient:
                     await asyncio.sleep(5)
                     continue
 
+                asyncio.create_task(self._preload_all_emotes(target_channel))
+
                 auth_user = ""
                 if self.plugin.token:
                     await self.plugin._ensure_token_valid()
                     auth_user = await self.plugin._fetch_auth_user_login()
 
-                # Если пользователь не авторизован через OAuth, подключаемся в анонимном режиме (justinfan)
                 if not auth_user or not self.plugin.token:
                     auth_user = f"justinfan{random.randint(10000, 99999)}"
 
@@ -219,6 +341,10 @@ class TwitchIRCClient:
                 message_text = chan_and_text[1]
             else:
                 message_text = msg_part.split(" ", 1)[1] if " " in msg_part else msg_part
+
+            # Разбор официальных эмодзи Twitch + кастомных эмодзи (7TV, BTTV, FFZ)
+            emotes_tag = tags.get("emotes", "")
+            message_text = _replace_twitch_emotes(message_text, emotes_tag, self._extra_emotes)
 
             ts_raw = tags.get("tmi-sent-ts")
             try:

@@ -10,7 +10,6 @@ from app.platforms.youtube.chat import YouTubeChatClient
 
 
 def extract_youtube_id(raw: str) -> str:
-    """Извлекает валидный 11-значный Video ID YouTube из ссылок любых типов."""
     if not raw:
         return ""
     raw = raw.strip()
@@ -42,7 +41,6 @@ def extract_youtube_id(raw: str) -> str:
 
 
 async def resolve_youtube_live_from_url(url_or_handle: str) -> str:
-    """Динамически извлекает активный videoId по ссылке на канал / стрим (например @handle/live)."""
     if not url_or_handle:
         return ""
 
@@ -125,8 +123,8 @@ class YouTubePlugin(BasePlugin):
 
             tdata = self.token_data
             r_token = tdata.get("refresh_token")
-            c_id = tdata.get("client_id")
-            c_sec = tdata.get("client_secret")
+            c_id = tdata.get("client_id") or self.config.get("client_id", "")
+            c_sec = tdata.get("client_secret") or self.config.get("client_secret", "")
 
             if r_token and c_id and c_sec:
                 from app.auth import youtube_auth
@@ -135,16 +133,21 @@ class YouTubePlugin(BasePlugin):
             return False
 
     async def _force_token_refresh(self) -> bool:
-        tdata = self.token_data
-        r_token = tdata.get("refresh_token")
-        c_id = tdata.get("client_id")
-        c_sec = tdata.get("client_secret")
+        async with self._token_refresh_lock:
+            # Двойная проверка: возможно, соседняя задача уже обновила токен, пока мы ждали лок
+            if is_token_valid("youtube"):
+                return True
 
-        if r_token and c_id and c_sec:
-            from app.auth import youtube_auth
-            logger.info("YouTube: Инициировано принудительное обновление токена (OAuth refresh)...")
-            return await youtube_auth.refresh(c_id, c_sec, r_token)
-        return False
+            tdata = self.token_data
+            r_token = tdata.get("refresh_token")
+            c_id = tdata.get("client_id") or self.config.get("client_id", "")
+            c_sec = tdata.get("client_secret") or self.config.get("client_secret", "")
+
+            if r_token and c_id and c_sec:
+                from app.auth import youtube_auth
+                logger.info("YouTube: Инициировано принудительное обновление токена (OAuth refresh)...")
+                return await youtube_auth.refresh(c_id, c_sec, r_token)
+            return False
 
     async def get_status(self):
         broadcast_id = self.broadcast_id
@@ -174,7 +177,6 @@ class YouTubePlugin(BasePlugin):
 
         status = await self.api_client.fetch_status(broadcast_id)
 
-        # Сбрасываем автоматический broadcast_id, если эфир был завершен
         if status.get("custom_status") in ("🔴 ЗАВЕРШЕН", "🔴 ОФФЛАЙН") and not self.config.get("broadcast_id"):
             tdata = self.token_data
             if "broadcast_id" in tdata:
@@ -183,6 +185,20 @@ class YouTubePlugin(BasePlugin):
                 set_token("youtube", tdata)
 
         return status
+
+    async def get_last_stream_settings(self) -> dict:
+        """Получает параметры последнего стрима с сервера YouTube."""
+        if not self.token:
+            return {"found": False, "error": "Нет токена авторизации"}
+        await self._ensure_token_valid()
+        return await self.api_client.get_last_broadcast_details()
+
+    async def edit_stream_details(self, broadcast_id: str, title: str = None, category_id: str = None, description: str = None, privacy: str = None) -> str:
+        """Редактирует параметры существующего стрима на YouTube."""
+        if not self.token:
+            return "YouTube: Нет токена авторизации"
+        await self._ensure_token_valid()
+        return await self.api_client.edit_broadcast(broadcast_id, title=title, category_id=category_id, description=description, privacy=privacy)
 
     async def get_broadcasts(self) -> list:
         if not self.token:

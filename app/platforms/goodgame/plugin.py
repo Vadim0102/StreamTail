@@ -42,6 +42,8 @@ class GoodGamePlugin(BasePlugin):
     def channel_slug(self) -> str:
         raw = self.config.get("channel", "").strip()
         if not raw:
+            raw = self._cached_user_login or self.token_data.get("broadcaster_login") or ""
+        if not raw:
             return ""
         if "goodgame.ru/" in raw:
             parts = [p for p in raw.split("goodgame.ru/")[-1].strip("/").split("/") if p]
@@ -58,8 +60,36 @@ class GoodGamePlugin(BasePlugin):
     def headers(self):
         return {
             "Authorization": f"Bearer {self.token}",
-            "Accept": "application/json"
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
         }
+
+    async def _auto_fetch_user_profile(self) -> str:
+        if self._cached_user_login:
+            return self._cached_user_login
+
+        if self.token:
+            try:
+                async with http_client.create_client(timeout=10.0) as client:
+                    resp = await client.get("https://goodgame.ru/api/4/user", headers=self.headers)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        if isinstance(data, list) and len(data) > 0:
+                            data = data[0]
+                        if isinstance(data, dict):
+                            username = data.get("username") or data.get("name")
+                            if username:
+                                self._cached_user_login = username
+                                from app.auth.token_store import set_token
+                                tdata = self.token_data
+                                tdata["broadcaster_login"] = username
+                                set_token("goodgame", tdata)
+                                logger.info(f"GoodGame: Автоматически определено имя канала: '{username}'")
+                                return username
+            except Exception as e:
+                logger.debug(f"GoodGame: Ошибка автоопределения профиля: {e!r}")
+
+        return ""
 
     async def _ensure_token_valid(self) -> bool:
         if is_token_valid("goodgame"):
@@ -71,8 +101,8 @@ class GoodGamePlugin(BasePlugin):
 
             tdata = self.token_data
             r_token = tdata.get("refresh_token")
-            c_id = tdata.get("client_id")
-            c_sec = tdata.get("client_secret")
+            c_id = tdata.get("client_id") or self.config.get("client_id", "")
+            c_sec = tdata.get("client_secret") or self.config.get("client_secret", "")
 
             if r_token and c_id and c_sec:
                 from app.auth import goodgame_auth
@@ -81,16 +111,25 @@ class GoodGamePlugin(BasePlugin):
             return False
 
     async def _get_stream_id(self, client: httpx.AsyncClient) -> str:
+        if not self.channel_slug:
+            await self._auto_fetch_user_profile()
+
         slug = self.channel_slug
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+        }
         if slug:
             try:
                 url = f"https://goodgame.ru/api/4/users/{slug}/stream"
-                resp = await client.get(url)
+                resp = await client.get(url, headers=headers)
                 if resp.status_code == 200:
                     data = resp.json()
-                    stream_id = data.get("id") or data.get("stream_id")
-                    if stream_id:
-                        return str(stream_id)
+                    if isinstance(data, list) and len(data) > 0:
+                        data = data[0]
+                    if isinstance(data, dict):
+                        stream_id = data.get("id") or data.get("stream_id")
+                        if stream_id:
+                            return str(stream_id)
             except Exception as e:
                 logger.debug(f"GoodGame: Не удалось получить ID по имени канала {slug}: {e!r}")
 
@@ -99,9 +138,12 @@ class GoodGamePlugin(BasePlugin):
                 resp = await client.get("https://goodgame.ru/api/4/user", headers=self.headers)
                 if resp.status_code == 200:
                     data = resp.json()
-                    stream_id = data.get("stream_id") or data.get("stream", {}).get("id") or data.get("channel", {}).get("id")
-                    if stream_id:
-                        return str(stream_id)
+                    if isinstance(data, list) and len(data) > 0:
+                        data = data[0]
+                    if isinstance(data, dict):
+                        stream_id = data.get("stream_id") or data.get("stream", {}).get("id") or data.get("channel", {}).get("id")
+                        if stream_id:
+                            return str(stream_id)
             except Exception as e:
                 logger.debug(f"GoodGame: Не удалось получить ID из профиля: {e!r}")
 
@@ -118,8 +160,11 @@ class GoodGamePlugin(BasePlugin):
             get_resp = await client.get(get_url, headers=self.headers, params=get_params)
             if get_resp.status_code == 200:
                 data = get_resp.json()
-                current_title = data.get("title") or ""
-                current_game_id = data.get("gameId") or 0
+                if isinstance(data, list) and len(data) > 0:
+                    data = data[0]
+                if isinstance(data, dict):
+                    current_title = data.get("title") or ""
+                    current_game_id = data.get("gameId") or 0
         except Exception as e:
             logger.debug(f"GoodGame: Не удалось прочитать текущие данные стрима перед записью: {e!r}")
 
@@ -134,47 +179,97 @@ class GoodGamePlugin(BasePlugin):
 
         try:
             resp = await client.post(get_url, headers=self.headers, params=get_params, json=payload)
-            if resp.status_code == 200 and resp.json().get("success") is True:
+            if resp.status_code == 200 and isinstance(resp.json(), dict) and resp.json().get("success") is True:
                 return "GoodGame: Данные трансляции успешно обновлены"
             return f"GoodGame Ошибка ({resp.status_code}): {resp.text[:150]}"
         except Exception as e:
             return f"GoodGame Исключение при записи: {e!r}"
 
+    def _parse_is_online(self, val) -> bool:
+        if val is None:
+            return False
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return val != 0
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "online", "yes", "live")
+        return bool(val)
+
     # ── Чтение статуса ────────────────────────────────────────────────────────
 
     async def get_status(self):
         status = {"is_live": False, "viewers": 0, "title": "", "game": ""}
+
+        if not self.channel_slug:
+            await self._auto_fetch_user_profile()
+
         slug = self.channel_slug
+
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            "Accept": "application/json"
+        }
 
         try:
             async with http_client.create_client() as client:
                 if slug:
                     url = f"https://goodgame.ru/api/4/users/{slug}/stream"
-                    resp = await client.get(url)
+                    resp = await client.get(url, headers=headers)
                     if resp.status_code == 200:
                         data = resp.json()
+                        if isinstance(data, list) and len(data) > 0:
+                            data = data[0]
                         if isinstance(data, dict):
+                            is_online = self._parse_is_online(data.get("online") or data.get("is_online") or data.get("status"))
                             status.update({
-                                "is_live": data.get("online", False),
+                                "is_live": is_online,
                                 "viewers": data.get("viewers", 0),
                                 "title": data.get("title") or "",
-                                "game": data.get("gameObj", {}).get("title", "") if data.get("gameObj") else ""
+                                "game": data.get("gameObj", {}).get("title", "") if isinstance(data.get("gameObj"), dict) else ""
                             })
-                            return status
+                            if is_online:
+                                return status
 
                 stream_id = await self._get_stream_id(client)
                 if stream_id:
                     url = f"https://goodgame.ru/api/4/streams/{stream_id}"
-                    resp = await client.get(url)
+                    resp = await client.get(url, headers=headers)
                     if resp.status_code == 200:
                         data = resp.json()
-                        stream = data if isinstance(data, dict) else (data[0] if isinstance(data, list) else {})
-                        status.update({
-                            "is_live": stream.get("online", False),
-                            "viewers": stream.get("viewers", 0),
-                            "title": stream.get("title") or "",
-                            "game": stream.get("gameObj", {}).get("title", "") if stream.get("gameObj") else ""
-                        })
+                        stream = data if isinstance(data, dict) else (data[0] if isinstance(data, list) and data else {})
+                        if isinstance(stream, dict):
+                            is_online = self._parse_is_online(stream.get("online") or stream.get("is_online") or stream.get("status"))
+                            status.update({
+                                "is_live": is_online,
+                                "viewers": stream.get("viewers", 0),
+                                "title": stream.get("title") or "",
+                                "game": stream.get("gameObj", {}).get("title", "") if isinstance(stream.get("gameObj"), dict) else ""
+                            })
+                            if is_online:
+                                return status
+
+                if slug:
+                    url_legacy = f"https://goodgame.ru/api/getchannelstatus?id={slug}&fmt=json"
+                    resp_leg = await client.get(url_legacy, headers=headers)
+                    if resp_leg.status_code == 200:
+                        data = resp_leg.json()
+                        if isinstance(data, dict):
+                            channel_data = data.get(slug) or (next(iter(data.values())) if data else {})
+                            if isinstance(channel_data, dict):
+                                st_val = channel_data.get("status") or channel_data.get("channel_status")
+                                is_online = self._parse_is_online(st_val)
+                                try:
+                                    viewers_cnt = int(channel_data.get("viewers", 0))
+                                except Exception:
+                                    viewers_cnt = 0
+                                status.update({
+                                    "is_live": is_online,
+                                    "viewers": viewers_cnt,
+                                    "title": channel_data.get("title") or status["title"],
+                                    "game": channel_data.get("game") or status["game"]
+                                })
+
         except Exception as e:
             logger.error(f"GoodGame: ошибка получения статуса: {e!r}")
         return status
@@ -204,13 +299,14 @@ class GoodGamePlugin(BasePlugin):
         try:
             async with http_client.create_client() as client:
                 search_url = "https://goodgame.ru/api/4/games"
-                search_resp = await client.get(search_url, params={"query": game})
+                search_resp = await client.get(search_url, params={"query": game}, headers=self.headers)
                 game_id = None
                 if search_resp.status_code == 200:
                     data = search_resp.json()
-                    games_list = data.get("games", {}).get("list", {}).get("list", [])
-                    if games_list and isinstance(games_list, list):
-                        game_id = games_list[0].get("id")
+                    if isinstance(data, dict):
+                        games_list = data.get("games", {}).get("list", {}).get("list", [])
+                        if games_list and isinstance(games_list, list):
+                            game_id = games_list[0].get("id")
 
                 if not game_id:
                     return f"GoodGame: Игра '{game}' не найдена"
@@ -231,18 +327,7 @@ class GoodGamePlugin(BasePlugin):
         if self._cached_user_login:
             return self._cached_user_login
 
-        if self.token:
-            try:
-                async with http_client.create_client(timeout=10.0) as client:
-                    resp = await client.get("https://goodgame.ru/api/4/user", headers=self.headers)
-                    if resp.status_code == 200:
-                        username = resp.json().get("username") or resp.json().get("name")
-                        if username:
-                            self._cached_user_login = username
-                            return username
-            except Exception:
-                pass
-
+        await self._auto_fetch_user_profile()
         return self.channel_slug
 
     # ── Методы чата ──

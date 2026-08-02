@@ -5,6 +5,7 @@ from urllib.parse import urlencode
 import httpx
 from app.auth.oauth_server import wait_for_oauth_code
 from app.auth.token_store import set_token
+from app.utils import http_client
 from app.utils.logger import logger
 
 AUTH_URL = "https://goodgame.ru/oauth2/authorize"
@@ -35,7 +36,7 @@ async def authenticate(client_id: str, client_secret: str) -> bool:
         return False
 
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
+        async with http_client.create_client(timeout=15.0) as client:
             resp = await client.post(TOKEN_URL, data={
                 "client_id": client_id,
                 "client_secret": client_secret,
@@ -68,7 +69,7 @@ async def authenticate(client_id: str, client_secret: str) -> bool:
 
 async def refresh(client_id: str, client_secret: str, refresh_token: str) -> bool:
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
+        async with http_client.create_client(timeout=15.0) as client:
             resp = await client.post(TOKEN_URL, data={
                 "client_id": client_id,
                 "client_secret": client_secret,

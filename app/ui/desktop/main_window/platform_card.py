@@ -19,7 +19,6 @@ class PlatformCard(tk.Frame):
 
         self.brand = BRAND_COLORS[theme_type].get(platform.lower(), BRAND_COLORS[theme_type]["twitch"])
 
-        # Базовый контейнер карточки с аккуратной цветной рамкой
         super().__init__(
             parent,
             bg=self.brand["bg"],
@@ -32,7 +31,6 @@ class PlatformCard(tk.Frame):
             *args, **kwargs
         )
 
-        # 1. Внутренняя шапка карточки (Иконка + Название платформы)
         self.header_frame = tk.Frame(self, bg=self.brand["bg"])
         self.header_frame.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
 
@@ -53,7 +51,6 @@ class PlatformCard(tk.Frame):
         )
         self.lbl_title.pack(side="left")
 
-        # 2. Статус трансляции
         self.lbl_status = tk.Label(
             self,
             text="Ожидание...",
@@ -63,7 +60,6 @@ class PlatformCard(tk.Frame):
         )
         self.lbl_status.grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 4))
 
-        # 3. Количество зрителей
         self.lbl_viewers = tk.Label(
             self,
             text="👁 Зрители: —",
@@ -73,7 +69,6 @@ class PlatformCard(tk.Frame):
         )
         self.lbl_viewers.grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 12))
 
-        # 4. Поля Название и Категория
         tk.Label(
             self,
             text="Название:",
@@ -103,7 +98,6 @@ class PlatformCard(tk.Frame):
         )
         self.combo_game.grid(row=4, column=1, sticky="ew", padx=5, pady=2)
 
-        # 5. Кнопки управления
         self.apply_frame = tk.Frame(self, bg=self.brand["bg"])
         self.apply_frame.grid(row=5, column=0, columnspan=2, pady=(14, 0), sticky="ew")
 
@@ -274,8 +268,8 @@ class PlatformCard(tk.Frame):
 
     def on_select_broadcast(self):
         dialog = tk.Toplevel(self)
-        dialog.title(f"Выбор трансляции — {self.platform.upper()}")
-        dialog.geometry("520x420")
+        dialog.title(f"Управление трансляциями — {self.platform.upper()}")
+        dialog.geometry("560x450")
         dialog.transient(self.winfo_toplevel())
         dialog.grab_set()
 
@@ -358,40 +352,153 @@ class PlatformCard(tk.Frame):
 
                     asyncio.create_task(trigger_single_update())
 
+        def edit_selected():
+            sel = listbox.curselection()
+            if sel and broadcasts:
+                idx = sel[0]
+                if idx < len(broadcasts):
+                    selected = broadcasts[idx]
+                    self.on_edit_stream_dialog(dialog, selected)
+
         btn_frame = ttk.Frame(dialog)
         btn_frame.pack(fill="x", padx=15, pady=10)
 
-        btn_select = ttk.Button(btn_frame, text="✅ Выбрать трансляцию", command=save_selection)
-        btn_select.pack(side="left", fill="x", expand=True, padx=(0, 5))
+        btn_select = ttk.Button(btn_frame, text="✅ Привязать", command=save_selection)
+        btn_select.pack(side="left", fill="x", expand=True, padx=(0, 4))
+
+        btn_edit = ttk.Button(btn_frame, text="✏️ Редактировать", command=edit_selected)
+        btn_edit.pack(side="left", fill="x", expand=True, padx=2)
 
         if self.platform.lower() in ("rutube", "youtube"):
             btn_create = ttk.Button(btn_frame, text="➕ Создать стрим",
                                     command=lambda: self.on_create_stream_dialog(dialog))
-            btn_create.pack(side="right", fill="x", expand=True, padx=(5, 0))
+            btn_create.pack(side="right", fill="x", expand=True, padx=(4, 0))
+
+    def on_edit_stream_dialog(self, parent_dialog, broadcast_item: dict):
+        """Диалог редактирования существующего стрима на YouTube / RUTUBE."""
+        edit_win = tk.Toplevel(parent_dialog)
+        edit_win.title(f"Редактирование трансляции [{broadcast_item['id']}] — {self.platform.upper()}")
+        edit_win.geometry("460x520")
+        edit_win.transient(parent_dialog)
+        edit_win.grab_set()
+
+        ttk.Label(edit_win, text="Название стрима:").pack(anchor="w", padx=15, pady=(15, 2))
+        title_var = tk.StringVar(value=broadcast_item.get("title", ""))
+        ttk.Entry(edit_win, textvariable=title_var, width=45).pack(fill="x", padx=15, pady=2)
+
+        ttk.Label(edit_win, text="Категория/Игра:").pack(anchor="w", padx=15, pady=(10, 2))
+        game_var = tk.StringVar()
+
+        yt_categories = {
+            "Игры (Gaming)": "20",
+            "Люди и Блоги (People & Blogs)": "22",
+            "Развлечения (Entertainment)": "24",
+            "Музыка (Music)": "10",
+            "Образование (Education)": "27",
+            "Наука и Технологии (Science & Tech)": "28"
+        }
+
+        if self.platform.lower() == "youtube":
+            combo_game = ttk.Combobox(edit_win, textvariable=game_var, values=list(yt_categories.keys()), state="readonly", width=42)
+            combo_game.pack(fill="x", padx=15, pady=2)
+            combo_game.current(0)
+        else:
+            combo_game = ttk.Combobox(edit_win, textvariable=game_var, values=self.app_core.game_service.get_favorites(), width=42)
+            combo_game.pack(fill="x", padx=15, pady=2)
+            game_var.set(self.game_var.get() or "Видеоигры")
+
+        ttk.Label(edit_win, text="Описание:").pack(anchor="w", padx=15, pady=(10, 2))
+        desc_var = tk.StringVar(value=broadcast_item.get("description", ""))
+        ttk.Entry(edit_win, textvariable=desc_var, width=45).pack(fill="x", padx=15, pady=2)
+
+        privacy_var = tk.StringVar(value="public")
+        adult_var = tk.BooleanVar(value=False)
+
+        if self.platform.lower() == "youtube":
+            ttk.Label(edit_win, text="Доступ:").pack(anchor="w", padx=15, pady=(10, 2))
+            ttk.Combobox(edit_win, textvariable=privacy_var, values=["public", "unlisted", "private"], state="readonly", width=42).pack(fill="x", padx=15, pady=2)
+        elif self.platform.lower() == "rutube":
+            ttk.Checkbutton(edit_win, text="Возрастное ограничение 18+", variable=adult_var).pack(anchor="w", padx=15, pady=(10, 2))
+
+        ttk.Label(edit_win, text="Загрузить новую обложку (опционально):").pack(anchor="w", padx=15, pady=(10, 2))
+        thumb_path_var = tk.StringVar()
+        thumb_frame = ttk.Frame(edit_win)
+        thumb_frame.pack(fill="x", padx=15, pady=2)
+        ttk.Entry(thumb_frame, textvariable=thumb_path_var, width=32).pack(side="left", fill="x", expand=True)
+
+        def choose_thumb():
+            from tkinter import filedialog
+            p = filedialog.askopenfilename(
+                title="Выберите обложку (JPG/PNG)",
+                filetypes=[("Изображения", "*.jpg *.jpeg *.png")]
+            )
+            if p:
+                thumb_path_var.set(p)
+
+        ttk.Button(thumb_frame, text="📁 Обзор", command=choose_thumb, width=8).pack(side="right", padx=(5, 0))
+
+        async def do_save_edit():
+            t = title_var.get().strip()
+            g = game_var.get().strip()
+            d = desc_var.get().strip()
+
+            btn_save_edit.config(state="disabled")
+            plugin = self.app_core.plugin_manager.get(self.platform)
+            if plugin:
+                if self.platform.lower() == "youtube":
+                    cat_id = yt_categories.get(g, "20")
+                    res = await plugin.edit_stream_details(broadcast_item["id"], title=t, category_id=cat_id, description=d, privacy=privacy_var.get())
+                else:
+                    res = await plugin.edit_stream_details(broadcast_item["id"], title=t, description=d, is_adult=adult_var.get())
+
+                tp = thumb_path_var.get().strip()
+                if tp:
+                    await plugin.upload_thumbnail(tp)
+
+                messagebox.showinfo("Успех", str(res), parent=edit_win)
+                edit_win.destroy()
+                parent_dialog.destroy()
+
+                try:
+                    status = await plugin.get_status()
+                    status["platform"] = self.platform
+                    self.app_core.event_bus.emit("stream.status_checked", status)
+                except Exception as ex:
+                    logger.debug(f"Ошибка обновления статуса: {ex!r}")
+
+        btn_save_edit = ttk.Button(edit_win, text="💾 Сохранить изменения", command=lambda: asyncio.create_task(do_save_edit()))
+        btn_save_edit.pack(pady=20, fill="x", padx=15)
 
     def on_create_stream_dialog(self, parent_dialog):
         create_win = tk.Toplevel(parent_dialog)
         create_win.title(f"Создание трансляции на {self.platform.upper()}")
-        create_win.geometry("450x550")
+        create_win.geometry("480x590")
         create_win.transient(parent_dialog)
         create_win.grab_set()
 
-        ttk.Label(create_win, text="Название нового стрима:").pack(anchor="w", padx=15, pady=(15, 2))
+        top_info_bar = ttk.Frame(create_win)
+        top_info_bar.pack(fill="x", padx=15, pady=(12, 0))
+
+        lbl_copy_status = ttk.Label(top_info_bar, text="⏳ Загрузка прошлых настроек...", font=("Segoe UI", 9, "italic"))
+        lbl_copy_status.pack(side="left")
+
+        ttk.Label(create_win, text="Название нового стрима:").pack(anchor="w", padx=15, pady=(10, 2))
         title_var = tk.StringVar(value=self.title_var.get())
         ttk.Entry(create_win, textvariable=title_var, width=45).pack(fill="x", padx=15, pady=2)
 
         ttk.Label(create_win, text="Категория/Игра:").pack(anchor="w", padx=15, pady=(10, 2))
         game_var = tk.StringVar()
 
+        yt_categories = {
+            "Игры (Gaming)": "20",
+            "Люди и Блоги (People & Blogs)": "22",
+            "Развлечения (Entertainment)": "24",
+            "Музыка (Music)": "10",
+            "Образование (Education)": "27",
+            "Наука и Технологии (Science & Tech)": "28"
+        }
+
         if self.platform.lower() == "youtube":
-            yt_categories = {
-                "Игры (Gaming)": "20",
-                "Люди и Блоги (People & Blogs)": "22",
-                "Развлечения (Entertainment)": "24",
-                "Музыка (Music)": "10",
-                "Образование (Education)": "27",
-                "Наука и Технологии (Science & Tech)": "28"
-            }
             combo_game_yt = ttk.Combobox(create_win, textvariable=game_var, values=list(yt_categories.keys()),
                                          state="readonly", width=42)
             combo_game_yt.pack(fill="x", padx=15, pady=2)
@@ -427,6 +534,7 @@ class PlatformCard(tk.Frame):
         stream_id_var = tk.StringVar()
         latency_var = tk.StringVar(value="ultraLow")
         shorts_var = tk.BooleanVar(value=False)
+        adult_var = tk.BooleanVar(value=False)
         streams_list = []
 
         if self.platform.lower() == "youtube":
@@ -457,6 +565,39 @@ class PlatformCard(tk.Frame):
 
             ttk.Checkbutton(create_win, text="Включить двойной стрим (Шортс формат)", variable=shorts_var).pack(
                 anchor="w", padx=15, pady=(12, 2))
+        elif self.platform.lower() == "rutube":
+            ttk.Checkbutton(create_win, text="Возрастное ограничение 18+", variable=adult_var).pack(
+                anchor="w", padx=15, pady=(12, 2))
+
+        async def copy_last_stream_settings():
+            plugin = self.app_core.plugin_manager.get(self.platform)
+            if plugin and hasattr(plugin, "get_last_stream_settings"):
+                last_cfg = await plugin.get_last_stream_settings()
+                if last_cfg.get("found"):
+                    if last_cfg.get("title"):
+                        title_var.set(last_cfg["title"])
+                    if last_cfg.get("description"):
+                        desc_var.set(last_cfg["description"])
+
+                    if self.platform.lower() == "youtube":
+                        cat_id = str(last_cfg.get("category_id", "20"))
+                        for k, v in yt_categories.items():
+                            if v == cat_id:
+                                game_var.set(k)
+                                break
+                        if last_cfg.get("latency"):
+                            latency_var.set(last_cfg["latency"])
+                    elif self.platform.lower() == "rutube":
+                        adult_var.set(last_cfg.get("is_adult", False))
+
+                    lbl_copy_status.config(text="✅ Прошлый сеттинг успешно скопирован!")
+                else:
+                    lbl_copy_status.config(text="ℹ️ Прошлые трансляции не найдены")
+
+        btn_copy = ttk.Button(top_info_bar, text="📋 Скопировать прошлый стрим", command=lambda: asyncio.create_task(copy_last_stream_settings()))
+        btn_copy.pack(side="right")
+
+        asyncio.create_task(copy_last_stream_settings())
 
         async def do_create():
             t = title_var.get().strip()
@@ -487,7 +628,7 @@ class PlatformCard(tk.Frame):
                         is_shorts=shorts_var.get()
                     )
                 else:
-                    res = await plugin.create_stream(title=t, game=g, description=d)
+                    res = await plugin.create_stream(title=t, game=g, description=d, is_adult=adult_var.get())
 
                 if res.get("success"):
                     if self.platform.lower() == "youtube":

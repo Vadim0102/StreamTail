@@ -450,4 +450,4 @@ class StreamTailGUI(ChatPanelMixin):
     async def _quit_app_async(self):
         self.remove_loguru_sink()
         await self.app_core.shutdown_async()
-        self.root.destroy()
+        self.root.after(0, self.root.destroy)

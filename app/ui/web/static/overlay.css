@@ -127,6 +127,17 @@ html, body {
     text-underline-offset: 3px;
 }
 
+/* Стилизация картинок эмодзи */
+.chat-emote {
+    height: 28px;
+    max-height: 28px;
+    width: auto;
+    vertical-align: middle;
+    margin: -2px 3px 0 3px;
+    display: inline-block;
+    object-fit: contain;
+}
+
 @keyframes slideInDown {
     from {
         opacity: 0;

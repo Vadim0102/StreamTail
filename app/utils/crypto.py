@@ -7,9 +7,16 @@ from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
+_cached_hw_id: str | None = None
+_cached_fernet: Fernet | None = None
+
 
 def get_hardware_id() -> str:
-    """Возвращает уникальный идентификатор оборудования (Hardware ID)."""
+    """Возвращает уникальный идентификатор оборудования (Hardware ID), кэшируя его в памяти."""
+    global _cached_hw_id
+    if _cached_hw_id:
+        return _cached_hw_id
+
     hw_id = ""
     try:
         if sys.platform == "win32":
@@ -86,11 +93,16 @@ def get_hardware_id() -> str:
             except Exception:
                 pass
 
+    _cached_hw_id = hw_id
     return hw_id
 
 
 def _get_fernet_cipher() -> Fernet:
-    """Генерирует криптографический Fernet-ключ из Hardware ID с помощью PBKDF2HMAC."""
+    """Кэширует и возвращает Fernet-ключ (произведенный через PBKDF2HMAC)."""
+    global _cached_fernet
+    if _cached_fernet is not None:
+        return _cached_fernet
+
     salt = b"StreamTail_HWID_Salt_v2_2026"
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
@@ -99,7 +111,8 @@ def _get_fernet_cipher() -> Fernet:
         iterations=100000,
     )
     key = base64.urlsafe_b64encode(kdf.derive(get_hardware_id().encode("utf-8")))
-    return Fernet(key)
+    _cached_fernet = Fernet(key)
+    return _cached_fernet
 
 
 def encrypt_text(plain_text: str) -> str:

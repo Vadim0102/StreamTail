@@ -76,8 +76,12 @@ class RutubeChatClient:
             broadcasts = await self.plugin.get_broadcasts()
             if broadcasts:
                 for b in broadcasts:
-                    if b.get("status") in ("live", "actual", "wait"):
+                    if b.get("status") in ("live", "actual", "wait", "online"):
+                        self.plugin._auto_broadcast_id = b["id"]
                         return b["id"]
+                first_bid = broadcasts[0]["id"]
+                self.plugin._auto_broadcast_id = first_bid
+                return first_bid
         except Exception as e:
             logger.debug(f"RUTUBE Chat: ошибка автоопределения broadcast_id: {e!r}")
 

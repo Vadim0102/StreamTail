@@ -182,9 +182,22 @@ function removeElementGracefully(el) {
 }
 
 function formatMessageText(str) {
-    const escaped = escapeHTML(str);
+    if (!str) return "";
+
+    // 1. Извлекаем теги эмодзи <img ...> во временные маркеры
+    const imgTokens = [];
+    let cleanStr = str.replace(/<img\s+[^>]*>/gi, function(match) {
+        const token = `___EMOTE_TOKEN_${imgTokens.length}___`;
+        imgTokens.push(match);
+        return token;
+    });
+
+    // 2. Экранируем спецсимволы в остальном тексте
+    let html = escapeHTML(cleanStr);
+
+    // 3. Форматируем ссылки http/https
     const urlRegex = /(https?:\/\/[^\s<]+)/g;
-    return escaped.replace(urlRegex, function(url) {
+    html = html.replace(urlRegex, function(url) {
         let cleanUrl = url;
         let trailing = "";
         while (cleanUrl && /[.,;)]$/.test(cleanUrl)) {
@@ -193,6 +206,13 @@ function formatMessageText(str) {
         }
         return `<a href="${cleanUrl}" target="_blank" rel="noopener noreferrer">${cleanUrl}</a>${trailing}`;
     });
+
+    // 4. Подставляем оригинальные теги <img> обратно
+    imgTokens.forEach((imgTag, idx) => {
+        html = html.replace(`___EMOTE_TOKEN_${idx}___`, imgTag);
+    });
+
+    return html;
 }
 
 function escapeHTML(str) {

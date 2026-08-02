@@ -97,6 +97,84 @@ class YouTubeApiClient:
 
         return status
 
+    async def get_last_broadcast_details(self) -> dict:
+        """Получает параметры самого последнего стрима с YouTube (даже созданного на сайте)."""
+        try:
+            async with http_client.create_client(timeout=15.0) as client:
+                resp = await client.get(
+                    "https://youtube.googleapis.com/youtube/v3/liveBroadcasts",
+                    params={"part": "id,snippet,status,contentDetails", "broadcastStatus": "all", "maxResults": 5},
+                    headers=self.headers
+                )
+                if resp.status_code == 200:
+                    items = resp.json().get("items", [])
+                    if items:
+                        item = items[0]
+                        b_id = item["id"]
+                        snippet = item.get("snippet", {})
+                        status = item.get("status", {})
+                        content_details = item.get("contentDetails", {})
+
+                        cat_id = "20"
+                        v_resp = await client.get(
+                            "https://youtube.googleapis.com/youtube/v3/videos",
+                            params={"part": "snippet", "id": b_id},
+                            headers=self.headers
+                        )
+                        if v_resp.status_code == 200:
+                            v_items = v_resp.json().get("items", [])
+                            if v_items:
+                                cat_id = v_items[0].get("snippet", {}).get("categoryId", "20")
+
+                        return {
+                            "found": True,
+                            "broadcast_id": b_id,
+                            "title": snippet.get("title", ""),
+                            "description": snippet.get("description", ""),
+                            "category_id": cat_id,
+                            "privacy": status.get("privacyStatus", "public"),
+                            "latency": content_details.get("latencyPreference", "ultraLow")
+                        }
+        except Exception as e:
+            logger.debug(f"YouTube Client: ошибка получения настроек последнего стрима: {e!r}")
+        return {"found": False}
+
+    async def edit_broadcast(self, broadcast_id: str, title: str = None, category_id: str = None, description: str = None, privacy: str = None) -> str:
+        """Полное редактирование существующих параметров трансляции на YouTube."""
+        try:
+            async with http_client.create_client(timeout=15.0) as client:
+                url = f"https://youtube.googleapis.com/youtube/v3/liveBroadcasts?part=snippet,status&id={broadcast_id}"
+                get_resp = await client.get(url, headers=self.headers)
+                if get_resp.status_code != 200:
+                    return f"YouTube: Ошибка чтения параметров стрима ({get_resp.status_code})"
+
+                items = get_resp.json().get("items", [])
+                if not items:
+                    return "YouTube: Стрим не найден"
+
+                item = items[0]
+                snippet = item["snippet"]
+                status = item["status"]
+
+                if title is not None:
+                    snippet["title"] = title
+                if description is not None:
+                    snippet["description"] = description
+                if privacy is not None:
+                    status["privacyStatus"] = privacy
+
+                put_url = "https://youtube.googleapis.com/youtube/v3/liveBroadcasts?part=snippet,status"
+                resp = await client.put(put_url, headers=self.headers, json={"id": broadcast_id, "snippet": snippet, "status": status})
+
+                if category_id:
+                    await self.update_category(broadcast_id, category_id)
+
+                if resp.status_code in (200, 201):
+                    return "YouTube: Стрим успешно отредактирован!"
+                return f"YouTube Ошибка ({resp.status_code}): {resp.text[:150]}"
+        except Exception as e:
+            return f"YouTube Исключение при редактировании: {e!r}"
+
     async def fetch_broadcasts(self) -> list:
         try:
             async with http_client.create_client(timeout=15.0) as client:
@@ -111,6 +189,7 @@ class YouTubeApiClient:
                         {
                             "id": item["id"],
                             "title": item["snippet"]["title"],
+                            "description": item["snippet"].get("description", ""),
                             "status": f"{item['status']['lifeCycleStatus']} | {item['status'].get('privacyStatus', 'public')}"
                         }
                         for item in items
@@ -189,7 +268,6 @@ class YouTubeApiClient:
             if "#shorts" not in description.lower():
                 description = f"{description}\n\n#shorts"
 
-        # Исправлено устаревшее datetime.utcnow() на timezone-aware utc
         start_time = (datetime.datetime.now(timezone.utc) + datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         try:

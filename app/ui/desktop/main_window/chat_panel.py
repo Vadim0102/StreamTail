@@ -4,15 +4,57 @@ from datetime import datetime
 import asyncio
 import time
 import re
+import io
+import hashlib
 import webbrowser
+from pathlib import Path
+from PIL import Image, ImageTk
+from collections import OrderedDict
 
 from app.utils.logger import logger
 from app.utils.text_utils import clean_redirect_links
 from app.utils.icon_manager import get_badge_icon_photo
+from app.utils.paths import get_app_data_dir
+
+class EmoteCache:
+    """Ограниченный LRU-кэш картинок эмодзи с полной поддержкой синтаксиса словаря (`in`, `[]`)."""
+
+    def __init__(self, max_size: int = 500) -> None:
+        self._cache: OrderedDict[str, ImageTk.PhotoImage | None] = OrderedDict()
+        self.max_size = max_size
+
+    def __contains__(self, url: object) -> bool:
+        return url in self._cache
+
+    def __getitem__(self, url: str) -> ImageTk.PhotoImage | None:
+        if url in self._cache:
+            self._cache.move_to_end(url)
+            return self._cache[url]
+        return None
+
+    def __setitem__(self, url: str, photo: ImageTk.PhotoImage | None) -> None:
+        if url in self._cache:
+            self._cache.move_to_end(url)
+        self._cache[url] = photo
+        if len(self._cache) > self.max_size:
+            self._cache.popitem(last=False)
+
+    def get(self, url: str, default: ImageTk.PhotoImage | None = None) -> ImageTk.PhotoImage | None:
+        return self[url] if url in self._cache else default
+
+_emote_cache = EmoteCache(max_size=500)
+
+
+def _get_emote_disk_path(url: str) -> Path:
+    """Возвращает путь к постоянному дисковому кэшу эмодзи в AppData."""
+    cache_dir = get_app_data_dir() / "cache" / "emotes"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    url_hash = hashlib.md5(url.encode('utf-8')).hexdigest()
+    return cache_dir / f"{url_hash}.bin"
 
 
 class ChatPanelMixin:
-    """Примесь логики Мультичата с возможностью селективной или полной очистки."""
+    """Примесь логики Мультичата с поддержкой дискового кэша эмодзи и динамической очистки."""
 
     def clear_platform_chat(self, platform: str):
         """Очищает сообщения только указанной платформы и перерисовывает оставшийся чат."""
@@ -111,6 +153,7 @@ class ChatPanelMixin:
         self.visible_messages = []
         self.max_display_messages = 300
         self._sort_timer_id = None
+        self._emote_redraw_timer = None
 
     def start_reply(self, platform, author_name, msg_id):
         for val in self.chat_target_combo['values']:
@@ -190,6 +233,9 @@ class ChatPanelMixin:
         if msg_id:
             for m in self.visible_messages:
                 if m["msg_id"] == msg_id and m["platform"] == platform:
+                    if "<img" in text and "<img" not in m.get("text", ""):
+                        m["text"] = text
+                        self._schedule_redraw()
                     return
 
         msg_obj = {
@@ -266,6 +312,113 @@ class ChatPanelMixin:
 
         self.chat_text.see(tk.END)
 
+    def _schedule_redraw(self):
+        """Плавная перерисовка чата при завершении загрузки картинки эмодзи."""
+        if getattr(self, "_emote_redraw_timer", None) is not None:
+            return
+        self._emote_redraw_timer = self.root.after(150, self._do_emote_redraw)
+
+    def _do_emote_redraw(self):
+        self._emote_redraw_timer = None
+        self._redraw_all_messages()
+
+    def _async_load_emote(self, url: str):
+        if url in _emote_cache and _emote_cache[url] is not None:
+            return
+
+        # 1. Сначала проверяем постоянный дисковый кэш в AppData (%APPDATA%/StreamTail/cache/emotes)
+        disk_path = _get_emote_disk_path(url)
+        if disk_path.exists():
+            try:
+                img_bytes = disk_path.read_bytes()
+                pil_img = self._process_emote_pil(img_bytes)
+                if pil_img:
+                    self._store_and_redraw_emote(url, pil_img)
+                    return
+            except Exception as e:
+                logger.debug(f"ChatPanel: ошибка чтения дискового кэша эмодзи: {e!r}")
+
+        # 2. Если на диске нет, скачиваем из сети
+        _emote_cache[url] = None
+
+        async def _download():
+            try:
+                from app.utils import http_client
+                async with http_client.create_client(timeout=10.0) as client:
+                    resp = await client.get(url)
+
+                    if resp.status_code != 200 and url.endswith(".png"):
+                        fallback_url = url[:-4] + ".gif"
+                        resp = await client.get(fallback_url)
+
+                    if resp.status_code == 200:
+                        img_bytes = resp.content
+
+                        # Сохраняем скачанный файл эмодзи на диск навсегда
+                        try:
+                            disk_path.write_bytes(img_bytes)
+                        except Exception:
+                            pass
+
+                        loop = asyncio.get_running_loop()
+                        pil_img = await loop.run_in_executor(None, self._process_emote_pil, img_bytes)
+                        if pil_img:
+                            self.root.after(0, self._store_and_redraw_emote, url, pil_img)
+            except Exception as e:
+                logger.debug(f"ChatPanel: не удалось загрузить эмодзи {url}: {e!r}")
+
+        asyncio.create_task(_download())
+
+    def _process_emote_pil(self, img_bytes: bytes) -> Image.Image | None:
+        """Декодирование и изменение размера PIL-картинки в фоновом потоке."""
+        try:
+            img = Image.open(io.BytesIO(img_bytes))
+            img.load()
+            img = img.resize((22, 22), Image.Resampling.LANCZOS)
+            return img
+        except Exception:
+            return None
+
+    def _store_and_redraw_emote(self, url: str, pil_img: Image.Image):
+        """Создание PhotoImage на главном потоке Tkinter и вызов перерисовки."""
+        try:
+            photo = ImageTk.PhotoImage(pil_img)
+            _emote_cache[url] = photo
+            self._schedule_redraw()
+        except Exception as e:
+            logger.debug(f"ChatPanel: ошибка создания PhotoImage на главном потоке: {e!r}")
+
+    def _insert_text_with_links(self, text_segment, colors):
+        url_pattern = re.compile(r'https?://[^\s<>"]+', re.IGNORECASE)
+        last_pos = 0
+
+        for match in url_pattern.finditer(text_segment):
+            start, end = match.span()
+            if start > last_pos:
+                self.chat_text.insert(tk.END, text_segment[last_pos:start], "msg_text")
+
+            raw_url = match.group(0)
+            url = raw_url
+            trailing_punct = ""
+            while url and url[-1] in ".,;)]!?":
+                trailing_punct = url[-1] + trailing_punct
+                url = url[:-1]
+
+            url_tag = f"url_{id(match)}_{int(time.time() * 1000)}"
+            self.chat_text.tag_configure(url_tag, foreground=colors.get("text_blue", "#89b4fa"), underline=True)
+            self.chat_text.tag_bind(url_tag, "<Button-1>", lambda e, u=url: webbrowser.open(u))
+            self.chat_text.tag_bind(url_tag, "<Enter>", lambda e: self.chat_text.config(cursor="hand2"))
+            self.chat_text.tag_bind(url_tag, "<Leave>", lambda e: self.chat_text.config(cursor=""))
+
+            self.chat_text.insert(tk.END, url, ("msg_text", "link", url_tag))
+            if trailing_punct:
+                self.chat_text.insert(tk.END, trailing_punct, "msg_text")
+
+            last_pos = end
+
+        if last_pos < len(text_segment):
+            self.chat_text.insert(tk.END, text_segment[last_pos:], "msg_text")
+
     def _append_chat_message_gui(self, platform, author, text, msg_id, author_id, timestamp, badges=None):
         platform = platform.lower()
 
@@ -322,38 +475,40 @@ class ChatPanelMixin:
 
         self.chat_text.insert(tk.END, f"{author}: ", name_tag)
 
-        url_pattern = re.compile(r'https?://[^\s<>"]+', re.IGNORECASE)
-        last_pos = 0
-
         from app.utils import theme_manager
         colors = theme_manager.get_theme_colors()
 
-        for match in url_pattern.finditer(text):
+        # Разбор и асинхронная подстановка эмодзи <img ...>
+        img_pattern = re.compile(r'<img\s+([^>]+)>', re.IGNORECASE)
+
+        last_pos = 0
+        for match in img_pattern.finditer(text):
             start, end = match.span()
             if start > last_pos:
-                self.chat_text.insert(tk.END, text[last_pos:start], "msg_text")
+                self._insert_text_with_links(text[last_pos:start], colors)
 
-            raw_url = match.group(0)
-            url = raw_url
-            trailing_punct = ""
-            while url and url[-1] in ".,;)]!?":
-                trailing_punct = url[-1] + trailing_punct
-                url = url[:-1]
+            attrs_str = match.group(1)
+            src_match = re.search(r'src="([^"]+)"', attrs_str, re.IGNORECASE)
+            alt_match = re.search(r'alt="([^"]+)"', attrs_str, re.IGNORECASE)
 
-            url_tag = f"url_{id(match)}_{int(time.time() * 1000)}"
-            self.chat_text.tag_configure(url_tag, foreground=colors.get("text_blue", "#89b4fa"), underline=True)
-            self.chat_text.tag_bind(url_tag, "<Button-1>", lambda e, u=url: webbrowser.open(u))
-            self.chat_text.tag_bind(url_tag, "<Enter>", lambda e: self.chat_text.config(cursor="hand2"))
-            self.chat_text.tag_bind(url_tag, "<Leave>", lambda e: self.chat_text.config(cursor=""))
+            if src_match:
+                img_url = src_match.group(1)
+                alt_text = alt_match.group(1) if alt_match else ":emote:"
 
-            self.chat_text.insert(tk.END, url, ("msg_text", "link", url_tag))
-            if trailing_punct:
-                self.chat_text.insert(tk.END, trailing_punct, "msg_text")
+                if img_url in _emote_cache and _emote_cache[img_url]:
+                    self.chat_text.image_create(tk.END, image=_emote_cache[img_url], align="center")
+                    self.chat_text.insert(tk.END, " ", "msg_text")
+                else:
+                    self.chat_text.insert(tk.END, f" {alt_text} ", "msg_text")
+                    self._async_load_emote(img_url)
+            else:
+                self.chat_text.insert(tk.END, match.group(0), "msg_text")
 
             last_pos = end
 
         if last_pos < len(text):
-            self.chat_text.insert(tk.END, text[last_pos:], "msg_text")
+            self._insert_text_with_links(text[last_pos:], colors)
+
         self.chat_text.insert(tk.END, "\n", "msg_text")
 
         end_index = self.chat_text.index("end-1c")
@@ -397,7 +552,7 @@ class ChatPanelMixin:
         safe_old_id = str(old_id).replace("|", "%7C")
         old_prefix = f"meta|{platform}|{safe_old_id}|"
 
-        for tag in self.chat_text.tag_names():
+        for tag in list(self.chat_text.tag_names()):
             if tag.startswith(old_prefix):
                 parts = tag.split("|")
                 author = parts[3]
@@ -410,9 +565,11 @@ class ChatPanelMixin:
 
                 ranges = self.chat_text.tag_ranges(tag)
                 if ranges:
-                    start, end = ranges[0], ranges[1]
                     self.chat_text.tag_delete(tag)
-                    self.chat_text.tag_add(new_tag, start, end)
+                    # Корректно переобновляем ВСЕ фрагменты многострочного сообщения
+                    for i in range(0, len(ranges), 2):
+                        self.chat_text.tag_add(new_tag, ranges[i], ranges[i + 1])
+
                     if target_msg is not None:
                         target_msg["tag"] = new_tag
                 break
@@ -430,6 +587,7 @@ class ChatPanelMixin:
         for msg in self.visible_messages:
             if msg["platform"] == platform and msg["author"].lower() == username.lower():
                 msg["text"] = "<сообщение удалено модератором>"
+                break
 
         self.chat_text.config(state=tk.NORMAL)
         ts = datetime.now().strftime("%H:%M:%S")
@@ -448,7 +606,7 @@ class ChatPanelMixin:
                         self.chat_text.insert(start,
                                               f"[{ts}] [{platform.upper()}] {author}: <сообщение удалено модератором>\n",
                                               "system")
-
+                break
         self.chat_text.see(tk.END)
         self.chat_text.config(state=tk.DISABLED)
 

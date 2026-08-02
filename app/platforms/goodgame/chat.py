@@ -2,11 +2,34 @@ import asyncio
 import json
 import ssl
 import time
+import re
+import inspect
 from collections import OrderedDict
 import websockets
 from app.core.schemas import ChatMessage, ChatAuthor
 from app.utils import http_client
 from app.utils.logger import logger
+
+# Регулярное выражение для поиска кодов смайлов GoodGame вида :smile_name:
+GG_SMILE_REGEX = re.compile(r':([a-zA-Z0-9_\-]+):')
+
+
+def _replace_goodgame_smiles(text: str) -> str:
+    """Заменяет коды смайлов GoodGame вида :code: на HTML-теги <img ...>."""
+    if not text or ":" not in text:
+        return text
+
+    def replace_match(match):
+        smile_code = match.group(1)
+        # Игнорируем обычные числа (например время 12:30:00)
+        if not smile_code or smile_code.isdigit():
+            return match.group(0)
+
+        ext = "gif" if ("gif" in smile_code.lower() or smile_code.endswith("-gif")) else "png"
+        s_url = f"https://static.goodgame.ru/images/smiles/{smile_code}.{ext}"
+        return f'<img src="{s_url}" class="chat-emote" alt=":{smile_code}:" title="{smile_code}">'
+
+    return GG_SMILE_REGEX.sub(replace_match, text)
 
 
 class GoodGameChatClient:
@@ -59,9 +82,12 @@ class GoodGameChatClient:
                     resp = await client.get(url)
                     if resp.status_code == 200:
                         data = resp.json()
-                        sid = data.get("id") or data.get("stream_id")
-                        if sid:
-                            self._channel_id = str(sid)
+                        if isinstance(data, list) and len(data) > 0:
+                            data = data[0]
+                        if isinstance(data, dict):
+                            sid = data.get("id") or data.get("stream_id")
+                            if sid:
+                                self._channel_id = str(sid)
             except Exception as e:
                 logger.debug(f"GoodGame Chat: Ошибка получения channel_id для {slug}: {e!r}")
 
@@ -71,22 +97,25 @@ class GoodGameChatClient:
                     resp = await client.get("https://goodgame.ru/api/4/user", headers=self.plugin.headers)
                     if resp.status_code == 200:
                         data = resp.json()
-                        uid = data.get("id") or data.get("user_id")
-                        if uid:
-                            self._user_id = int(uid)
+                        if isinstance(data, list) and len(data) > 0:
+                            data = data[0]
+                        if isinstance(data, dict):
+                            uid = data.get("id") or data.get("user_id")
+                            if uid:
+                                self._user_id = int(uid)
 
-                        c_tok = data.get("chat_token") or data.get("token") or self.plugin.token
-                        if c_tok:
-                            self._chat_token = c_tok
+                            c_tok = data.get("chat_token") or data.get("token") or self.plugin.token
+                            if c_tok:
+                                self._chat_token = c_tok
 
-                        if not self._channel_id:
-                            sid = data.get("stream_id") or data.get("stream", {}).get("id") or data.get("channel", {}).get("id")
-                            if sid:
-                                self._channel_id = str(sid)
+                            if not self._channel_id:
+                                sid = data.get("stream_id") or data.get("stream", {}).get("id") or data.get("channel", {}).get("id")
+                                if sid:
+                                    self._channel_id = str(sid)
 
-                        uname = data.get("username") or data.get("name")
-                        if uname:
-                            self.plugin._cached_user_login = uname
+                            uname = data.get("username") or data.get("name")
+                            if uname:
+                                self.plugin._cached_user_login = uname
             except Exception as e:
                 logger.debug(f"GoodGame Chat: Ошибка получения профиля пользователя: {e!r}")
 
@@ -247,7 +276,6 @@ class GoodGameChatClient:
                     "Origin": "https://goodgame.ru"
                 }
 
-                import inspect
                 sig = inspect.signature(websockets.connect)
                 connect_kwargs = {}
                 if "additional_headers" in sig.parameters:
@@ -363,9 +391,11 @@ class GoodGameChatClient:
                     logger.debug(f"GoodGame Chat: Отфильтровано собственное дублирующее сообщение: '{text}'")
                     continue
 
+                # Подстановка картинок смайлов GoodGame
+                text = _replace_goodgame_smiles(text)
+
                 msg_id = str(m.get("message_id") or m.get("id") or f"gg_{int(time.time() * 1000)}")
 
-                # Безопасная дедупликация через FIFO-очередь OrderedDict
                 if msg_id in self._processed_msg_ids:
                     continue
 
