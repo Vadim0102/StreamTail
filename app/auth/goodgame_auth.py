@@ -6,6 +6,7 @@ import httpx
 from app.auth.oauth_server import wait_for_oauth_code
 from app.auth.token_store import set_token
 from app.utils import http_client
+from app.utils.log_redact import redact_dict
 from app.utils.logger import logger
 
 AUTH_URL = "https://goodgame.ru/oauth2/authorize"
@@ -49,7 +50,7 @@ async def authenticate(client_id: str, client_secret: str) -> bool:
 
         access_token = data.get("access_token")
         if not access_token:
-            logger.error(f"GoodGame API не вернул access_token. Ответ: {data}")
+            logger.error(f"GoodGame API не вернул access_token. Ответ: {redact_dict(data)}")
             return False
 
         expires_in = data.get("expires_in", 3600)

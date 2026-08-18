@@ -20,8 +20,12 @@ class HTTPClientManager:
         self._last_proxy_url: str | None = None
         self._lock = asyncio.Lock()
 
-    def get_proxy_settings(self) -> str | None:
+    def get_proxy_settings(self, platform: str = None) -> str | None:
         config = db.get_setting("app_config") or {}
+        if platform:
+            plat_proxy = config.get("platforms", {}).get(platform.lower(), {}).get("proxy_url", "").strip()
+            if plat_proxy:
+                return plat_proxy
         proxy_url = config.get("app", {}).get("proxy_url", "").strip()
         return proxy_url if proxy_url else None
 
@@ -37,7 +41,7 @@ class HTTPClientManager:
                     await self._shared_client.aclose()
 
                 limits = httpx.Limits(max_keepalive_connections=50, max_connections=200)
-                timeout = httpx.Timeout(20.0, connect=10.0, pool=15.0)
+                timeout = httpx.Timeout(25.0, connect=12.0, read=20.0, pool=15.0)
 
                 self._shared_client = httpx.AsyncClient(
                     proxy=current_proxy,
@@ -95,7 +99,7 @@ class HTTPClientManager:
 
         reply = sock.recv(4)
         if len(reply) < 4 or reply[1] != 0:
-            raise ConnectionError(f"SOCKS5 отклонил соединение. Код ответа: {reply[1] if len(reply) >= 2 else 'неизвестен'}")
+            raise ConnectionError(f"SOCKS5 отклонил соединение: {reply[1] if len(reply) >= 2 else 'неизвестно'}")
 
         atyp = reply[3]
         if atyp == 1:
@@ -129,27 +133,38 @@ class HTTPClientManager:
             raise ConnectionError(f"HTTP CONNECT прокси вернул ошибку: {first_line}")
 
 
-# Глобальный экземпляр менеджера
 http_manager = HTTPClientManager()
 
 
 @contextlib.asynccontextmanager
-async def create_client(*args, **kwargs) -> AsyncGenerator[httpx.AsyncClient, None]:
-    """
-    Возвращает разделяемый экземпляр httpx.AsyncClient из пула.
-    Аргументы игнорируются, так как клиент глобальный.
-    Таймауты следует передавать напрямую в методы: await client.get(url, timeout=10.0)
-    """
-    client = await http_manager.get_client()
-    yield client
+async def create_client(proxy_url: str = None, *args, **kwargs) -> AsyncGenerator[httpx.AsyncClient, None]:
+    if proxy_url:
+        limits = httpx.Limits(max_keepalive_connections=20, max_connections=50)
+        timeout = kwargs.pop("timeout", None) or httpx.Timeout(25.0, connect=12.0, read=20.0, pool=15.0)
+        async with httpx.AsyncClient(proxy=proxy_url, timeout=timeout, limits=limits, follow_redirects=True, **kwargs) as client:
+            yield client
+    elif kwargs:
+        # Явно переданные параметры (например timeout=10.0) должны реально
+        # применяться к запросу. Раньше они тихо отбрасывались через **kwargs
+        # и запрос всегда уходил через общий shared-клиент с фиксированным
+        # профилем таймаутов (25s/connect 12s/read 20s/pool 15s) — вызывающий
+        # код думал, что задал свой таймаут, а на деле получал совсем другой.
+        current_proxy = http_manager.get_proxy_settings()
+        limits = httpx.Limits(max_keepalive_connections=20, max_connections=50)
+        kwargs.setdefault("timeout", httpx.Timeout(25.0, connect=12.0, read=20.0, pool=15.0))
+        async with httpx.AsyncClient(proxy=current_proxy, limits=limits, follow_redirects=True, **kwargs) as client:
+            yield client
+    else:
+        client = await http_manager.get_client()
+        yield client
 
 
 async def close_shared_client() -> None:
     await http_manager.close()
 
 
-def get_proxy_settings() -> str | None:
-    return http_manager.get_proxy_settings()
+def get_proxy_settings(platform: str = None) -> str | None:
+    return http_manager.get_proxy_settings(platform)
 
 
 def connect_via_proxy_sync(target_host: str, target_port: int, proxy_url: str) -> socket.socket:

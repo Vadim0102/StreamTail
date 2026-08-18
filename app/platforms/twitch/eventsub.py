@@ -3,6 +3,8 @@ import json
 import ssl
 import websockets
 from app.utils import http_client
+from app.utils.reconnect import ReconnectBackoff
+from app.utils.log_redact import redact_proxy_url
 from app.utils.logger import logger
 
 
@@ -28,7 +30,7 @@ class TwitchEventSubClient:
         logger.info("Twitch EventSub: real-time клиент остановлен.")
 
     async def _websocket_loop(self):
-        backoff = 5
+        backoff = ReconnectBackoff(initial=5, max_backoff=120, label="Twitch EventSub")
         while self._running:
             try:
                 await self.plugin._ensure_token_valid()
@@ -57,7 +59,7 @@ class TwitchEventSubClient:
                 # Поддержка обхода блокировок/проксирования для сокета EventSub
                 proxy = http_client.get_proxy_settings()
                 if proxy:
-                    logger.debug(f"Twitch EventSub: туннелирование сокета через прокси-сервер {proxy}")
+                    logger.debug(f"Twitch EventSub: туннелирование сокета через прокси-сервер {redact_proxy_url(proxy)}")
                     sock = await asyncio.get_running_loop().run_in_executor(
                         None, http_client.connect_via_proxy_sync, "eventsub.wss.twitch.tv", 443, proxy
                     )
@@ -72,7 +74,7 @@ class TwitchEventSubClient:
                     ws = await websockets.connect(url, ssl=ssl_context, **connect_kwargs)
 
                 async with ws:
-                    backoff = 5
+                    backoff.reset()
                     async for raw_message in ws:
                         if not self._running:
                             break
@@ -82,9 +84,8 @@ class TwitchEventSubClient:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.error(f"Twitch EventSub: сбой веб-сокета: {e!r}. Реконнект через {backoff}с...")
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 120)
+                logger.error(f"Twitch EventSub: сбой веб-сокета: {e!r}. Реконнект через {backoff.current}с...")
+                await backoff.wait()
 
     async def _handle_message(self, data: dict):
         metadata = data.get("metadata", {})

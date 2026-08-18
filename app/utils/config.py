@@ -4,7 +4,7 @@ from app.core import __version__ as version
 
 def load_config() -> dict:
     default_config = {
-        "app": {"check_interval": 15, "version": version},
+        "app": {"check_interval": 15, "version": version, "proxy_url": "", "overlay_token": ""},
         "favorites": {"games": ["Just Chatting", "Разговоры", "Игры", "Retro"]},
         "platforms": {
             "twitch": {"enabled": True, "client_id": "", "client_secret": "", "channel": ""},
@@ -29,6 +29,7 @@ def load_config() -> dict:
             "skip_duplicates": True,
             "duplicate_cooldown": 15,
             "blacklisted_users": "Nightbot, StreamElements, Moobot, WizeBot, Fossabot",
+            "ignored_users": [],  # Автосохраняемый второй список игнорирования ПКМ
             "regex_filter": "",
             "platforms": {
                 "twitch": True,
@@ -50,7 +51,6 @@ def load_config() -> dict:
     if isinstance(db_config, dict):
         return db_config
 
-    # Если в БД хранились поврежденные или нерасшифрованные данные (строка), сбрасываем на дефолт
     db.set_setting("app_config", default_config)
     db.set_setting("profiles", {"Default": default_config})
     return default_config

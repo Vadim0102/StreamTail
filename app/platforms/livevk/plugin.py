@@ -1,5 +1,8 @@
 import json
 import re
+import os
+import time
+import mimetypes
 import urllib.parse
 import httpx
 from app.plugins.base import BasePlugin
@@ -69,6 +72,10 @@ class LiveVKPlugin(BasePlugin):
     @property
     def raw_token_config(self) -> str:
         return self.config.get("token", "").strip() or self.token_data.get("access_token", "")
+
+    @property
+    def proxy_url(self) -> str | None:
+        return http_client.get_proxy_settings("livevk")
 
     @property
     def client_id(self):
@@ -156,7 +163,7 @@ class LiveVKPlugin(BasePlugin):
                     tdata = self.token_data
                     tdata["owner_id"] = extracted
                     set_token("livevk", tdata)
-                    logger.info(f"VK Live: Автоматически извлечен Owner ID из кук: '{extracted}'")
+                    logger.info(f"VK Live: Извлечен Owner ID из кук: '{extracted}'")
                     return extracted
 
         urls = [
@@ -168,7 +175,7 @@ class LiveVKPlugin(BasePlugin):
         ]
 
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.proxy_url, timeout=15.0) as client:
                 for url in urls:
                     resp = await client.get(url, headers=self.headers)
                     if resp.status_code == 200:
@@ -190,10 +197,10 @@ class LiveVKPlugin(BasePlugin):
                                 tdata = self.token_data
                                 tdata["owner_id"] = nick_str
                                 set_token("livevk", tdata)
-                                logger.info(f"VK Live: Автоматически определен Owner ID через API: '{nick_str}'")
+                                logger.info(f"VK Live: Определен Owner ID через API: '{nick_str}'")
                                 return nick_str
         except Exception as e:
-            logger.debug(f"VK Live: не удалось автоматически получить профиль: {e!r}")
+            logger.debug(f"VK Live: ошибка автоопределения профиля: {e!r}")
 
         return ""
 
@@ -203,6 +210,7 @@ class LiveVKPlugin(BasePlugin):
             "viewers": 0,
             "title": "",
             "game": "",
+            "likes": 0,
             "needs_publish": False
         }
 
@@ -213,9 +221,11 @@ class LiveVKPlugin(BasePlugin):
             return status
 
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.proxy_url) as client:
                 url = f"{self.api_base}/blog/{self.owner_id}/public_video_stream"
                 resp = await client.get(url, headers=self.headers)
+
+                likes_count = 0
 
                 if resp.status_code == 200:
                     data = resp.json()
@@ -235,6 +245,7 @@ class LiveVKPlugin(BasePlugin):
                     game = category_data.get("title") or ""
                     count_data = data.get("count") or {}
                     viewers = count_data.get("viewers") or 0
+                    likes_count = count_data.get("likes") or count_data.get("likesCount") or 0
 
                     if has_active_stream:
                         first_s = stream_data[0] if isinstance(stream_data, list) else stream_data
@@ -245,16 +256,39 @@ class LiveVKPlugin(BasePlugin):
                                 game = first_s.get("category", {}).get("title") or ""
                             if not viewers:
                                 viewers = first_s.get("count", {}).get("viewers") or first_s.get("viewers") or 0
+                            if not likes_count:
+                                likes_count = (
+                                    first_s.get("count", {}).get("likes") or
+                                    first_s.get("count", {}).get("likesCount") or
+                                    first_s.get("likesCount") or 0
+                                )
 
                     status.update({
                         "is_live": is_live,
                         "viewers": viewers,
                         "title": str(title).strip(),
                         "game": str(game).strip(),
+                        "likes": likes_count,
                         "needs_publish": True
                     })
+
+                try:
+                    stats_url = f"{self.api_base}/channel/{self.owner_id}/manage/stream/slot/default/statistics"
+                    stats_resp = await client.get(stats_url, headers=self.headers)
+                    if stats_resp.status_code == 200:
+                        stats_json = stats_resp.json()
+                        stream_counts = stats_json.get("data", {}).get("stream", {}).get("counts", {})
+                        if isinstance(stream_counts, dict):
+                            c_likes = stream_counts.get("likesCount")
+                            if c_likes is not None:
+                                status["likes"] = int(c_likes)
+                except Exception as ex_stats:
+                    logger.debug(f"VK Live: ошибка получения статистики лайков: {ex_stats!r}")
+
         except Exception as e:
-            logger.error(f"Ошибка статуса VK: {e!r}")
+            err_text = "Таймаут соединения" if "Timeout" in type(e).__name__ else f"{e!r}"
+            logger.debug(f"Ошибка статуса VK: {err_text}")
+            raise
 
         return status
 
@@ -291,12 +325,64 @@ class LiveVKPlugin(BasePlugin):
         if not payload:
             return "VK Live: Нет данных для обновления"
 
-        async with http_client.create_client(timeout=10.0) as client:
+        async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
             url = f"{self.api_base}/channel/{self.owner_id}/manage/stream"
             resp = await client.put(url, headers=self.headers, data=payload)
             if resp.status_code in (200, 204):
                 return "VK Live: Данные трансляции успешно сохранены"
             return f"VK Ошибка ({resp.status_code}): {resp.text}"
+
+    async def upload_thumbnail(self, image_path: str) -> str:
+        if not self.token:
+            return "VK Live: Нет токена авторизации"
+        if not self.owner_id:
+            await self._auto_fetch_user_profile()
+        if not self.owner_id:
+            return "VK Live: Не задан Owner ID"
+        if not os.path.exists(image_path):
+            return f"VK Live: Файл обложки '{image_path}' не найден"
+
+        try:
+            with open(image_path, "rb") as f:
+                file_bytes = f.read()
+
+            upload_url = "https://api.live.vkvideo.ru/v1/media_data/image/?container_type=channel_stream_slot_cover_image"
+
+            async with http_client.create_client(proxy_url=self.proxy_url, timeout=30.0) as client:
+                # 1. Шаг 1: Загрузка изображения в сервис media_data (из HAR файла)
+                raw_headers = dict(self.headers)
+                raw_headers["Content-Type"] = "application/x-www-form-urlencoded"
+                raw_headers["Content-Length"] = str(len(file_bytes))
+
+                resp = await client.post(upload_url, headers=raw_headers, content=file_bytes)
+                if resp.status_code != 200:
+                    return f"VK Live: Ошибка загрузки картинки ({resp.status_code}): {resp.text[:100]}"
+
+                image_data = resp.json()
+                image_id = image_data.get("id")
+                if not image_id:
+                    return "VK Live: Сервер не вернул ID загруженного изображения"
+
+                # 2. Шаг 2: Привязка image_id к слоту трансляции канала (из HAR файла)
+                slot_url = f"{self.api_base}/channel/{self.owner_id}/manage/stream/slot/0"
+                slot_payload = {
+                    "cover_image_id": image_id,
+                    "slot_url": "default",
+                    "use_stream_preview_mode": "true"
+                }
+
+                slot_headers = dict(self.headers)
+                slot_headers["Content-Type"] = "application/x-www-form-urlencoded"
+
+                slot_resp = await client.put(slot_url, headers=slot_headers, data=slot_payload)
+                if slot_resp.status_code in (200, 201, 204):
+                    return "VK Live: Обложка трансляции успешно обновлена!"
+
+                return f"VK Live: Ошибка привязки обложки ({slot_resp.status_code}): {slot_resp.text[:100]}"
+
+        except Exception as e:
+            logger.exception(f"VK Live upload_thumbnail exception: {e!r}")
+            return f"VK Live Исключение при загрузке обложки: {e!r}"
 
     async def set_title(self, title: str) -> str:
         if not self.token:
@@ -330,7 +416,7 @@ class LiveVKPlugin(BasePlugin):
 
     async def _find_category_id(self, game: str) -> str | None:
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
                 cat_url = f"{self.api_base}/public_video_stream/category/"
                 cat_resp = await client.get(cat_url, params={"search": game})
 
@@ -351,7 +437,7 @@ class LiveVKPlugin(BasePlugin):
             return "VK Live: Не задан Owner ID"
 
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
                 url = f"{self.api_base}/channel/{self.owner_id}/manage/stream"
                 payload = {
                     "publish": "1",
@@ -380,7 +466,7 @@ class LiveVKPlugin(BasePlugin):
             await self._auto_fetch_user_profile()
 
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
                 url = f"{self.api_base}/blog/{self.owner_id}/public_video_stream"
                 resp = await client.get(url, headers=self.headers)
                 if resp.status_code == 200:

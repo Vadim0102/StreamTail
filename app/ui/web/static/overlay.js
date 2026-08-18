@@ -33,15 +33,35 @@ const AUTHOR_COLORS = {
 let ws = null;
 let reconnectTimer = null;
 
+function buildWebSocketUrl() {
+    const wsOverride = urlParams.get("ws");
+    if (wsOverride) {
+        const hasScheme = /^wss?:\/\//i.test(wsOverride);
+        let base = hasScheme ? wsOverride : "ws://" + wsOverride;
+        base = base.replace(/\/+$/, "");
+        if (!base.includes("/api/chat/ws")) {
+            base += "/api/chat/ws";
+        }
+        return base;
+    }
+
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    return protocol + "//" + window.location.host + "/api/chat/ws";
+}
+
 function connectWebSocket() {
     if (ws) {
         try { ws.close(); } catch(e) {}
         ws = null;
     }
 
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = protocol + "//" + window.location.host + "/api/chat/ws";
+    let wsUrl = buildWebSocketUrl();
+    const token = urlParams.get("token");
+    if (token) {
+        wsUrl += (wsUrl.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(token);
+    }
 
+    console.log("[StreamTail Overlay] Подключение к сокету:", wsUrl);
     ws = new WebSocket(wsUrl);
 
     ws.onopen = function() {

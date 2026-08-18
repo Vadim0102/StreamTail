@@ -1,16 +1,19 @@
 import asyncio
 import threading
 import time
+import datetime
+import re
+import httpx
 import pytchat
+from collections import OrderedDict
 from app.core.schemas import ChatMessage, ChatAuthor
+from app.utils import http_client
 from app.utils.logger import logger
 
 
 def _extract_youtube_message_text(c, emotes_cache: dict = None) -> str:
-    """Извлекает текст сообщения и заменяет эмодзи YouTube на HTML-теги <img ...>."""
     message_text = ""
 
-    # 1. Пробуем собрать из c.messageEx (если доступен список элементов сообщения)
     if hasattr(c, "messageEx") and isinstance(c.messageEx, list) and c.messageEx:
         parts = []
         for item in c.messageEx:
@@ -33,7 +36,6 @@ def _extract_youtube_message_text(c, emotes_cache: dict = None) -> str:
     if not message_text:
         message_text = getattr(c, "message", "")
 
-    # 2. Пополняем кэш эмодзи и производим замену через c.emotes
     if hasattr(c, "emotes") and c.emotes:
         for e in c.emotes:
             if isinstance(e, dict):
@@ -62,9 +64,14 @@ class YouTubeChatClient:
     def __init__(self, plugin):
         self.plugin = plugin
         self._thread = None
+        self._api_poll_task = None
         self._chat_running = False
         self._main_loop = None
+        self._pytchat_active = False  # Флаг активности pytchat
         self._youtube_emotes_cache = {}
+        self._processed_msg_ids = OrderedDict()
+        self._processed_content_keys = OrderedDict()
+        self._max_processed_ids = 1000
 
     async def start(self):
         if self._chat_running:
@@ -76,7 +83,43 @@ class YouTubeChatClient:
 
         self._thread = threading.Thread(target=self._chat_thread_loop, daemon=True)
         self._thread.start()
-        logger.info("YouTube Chat: запущен фоновый поток pytchat.")
+
+        self._api_poll_task = asyncio.create_task(self._api_chat_poll_loop())
+
+        logger.info("YouTube Chat: запущен гибридный pytchat/API v3 слушатель.")
+
+    async def stop(self):
+        self._chat_running = False
+        self._pytchat_active = False
+        if self._api_poll_task:
+            self._api_poll_task.cancel()
+            self._api_poll_task = None
+        self._thread = None
+        logger.info("YouTube Chat: остановка фонового слушателя.")
+
+    async def _resolve_broadcast_id(self) -> str:
+        raw_bid = self.plugin.broadcast_id
+        if len(raw_bid) == 11 and "/" not in raw_bid and not raw_bid.startswith("@"):
+            return raw_bid
+
+        # 1. Пробуем определить 11-символьный video_id из URL/хэндла канала через HTML
+        if raw_bid:
+            from app.platforms.youtube.plugin import resolve_youtube_live_from_url
+            bid = await resolve_youtube_live_from_url(raw_bid)
+            if len(bid) == 11 and "/" not in bid:
+                self.plugin._auto_broadcast_id = bid
+                return bid
+
+        # 2. Если по URL не нашли, запрашиваем активный стрим через API v3 (если есть токен)
+        if self.plugin.token:
+            await self.plugin._ensure_token_valid()
+            from app.auth.youtube_auth import _fetch_broadcast_id
+            bid = await _fetch_broadcast_id(self.plugin.token)
+            if bid and len(bid) == 11:
+                self.plugin._auto_broadcast_id = bid
+                return bid
+
+        return ""
 
     async def _load_initial_history(self):
         await asyncio.sleep(1)
@@ -86,12 +129,14 @@ class YouTubeChatClient:
 
         logger.info("YouTube Chat: загрузка начальной истории чата через API v3...")
         try:
-            items = await self.plugin.api_client.fetch_chat_history(self.plugin.broadcast_id)
-            if items:
-                for item in items:
-                    msg = self._parse_api_message(item, is_history=True)
-                    if msg:
-                        self._emit_message(msg)
+            broadcast_id = await self._resolve_broadcast_id()
+            if broadcast_id:
+                items = await self.plugin.api_client.fetch_chat_history(broadcast_id)
+                if items:
+                    for item in items:
+                        msg = self._parse_api_message(item, is_history=True)
+                        if msg:
+                            self._emit_message(msg)
         except Exception as e:
             logger.error(f"YouTube Chat: ошибка загрузки истории чата через API v3: {e!r}")
         finally:
@@ -138,7 +183,6 @@ class YouTubeChatClient:
 
             published_at = snippet.get("publishedAt", "")
             try:
-                import datetime
                 ts_str = published_at.replace("Z", "+00:00")
                 dt = datetime.datetime.fromisoformat(ts_str)
                 timestamp = int(dt.timestamp() * 1000)
@@ -148,7 +192,6 @@ class YouTubeChatClient:
             msg_text = snippet.get("textMessageDetails", {}).get("messageText", "") if "textMessageDetails" in snippet else snippet.get("displayMessage", "")
             msg_id = item.get("id", "")
 
-            # Подстановка известных URL эмодзи из кэша
             if self._youtube_emotes_cache and msg_text:
                 for e_name, e_url in self._youtube_emotes_cache.items():
                     clean_name = e_name.strip(":")
@@ -208,7 +251,18 @@ class YouTubeChatClient:
                 badges=badges_list
             )
 
-            timestamp = getattr(c, "timestamp", int(time.time() * 1000))
+            timestamp = int(time.time() * 1000)
+            c_ts = getattr(c, "timestamp", None)
+            if c_ts:
+                try:
+                    if isinstance(c_ts, (int, float)):
+                        timestamp = int(c_ts) if c_ts > 10000000000 else int(c_ts * 1000)
+                    elif str(c_ts).isdigit():
+                        v = int(c_ts)
+                        timestamp = v if v > 10000000000 else (v * 1000)
+                except Exception:
+                    pass
+
             msg_id = getattr(c, "id", f"yt_{int(time.time() * 1000)}")
 
             return ChatMessage(
@@ -224,36 +278,48 @@ class YouTubeChatClient:
             return None
 
     def _emit_message(self, msg: ChatMessage):
-        if msg.id:
-            self.plugin._chat_history_cache[msg.id] = {
-                "author_id": msg.author.id,
-                "text": msg.text,
-                "timestamp": msg.timestamp
-            }
-            if len(self.plugin._chat_history_cache) > 150:
-                first_key = next(iter(self.plugin._chat_history_cache))
-                self.plugin._chat_history_cache.pop(first_key, None)
+        if not msg or not msg.id:
+            return
+
+        # 1. Дедупликация по ID
+        if msg.id in self._processed_msg_ids:
+            return
+
+        # 2. Дедупликация по содержанию (Автор + Текст + 10-секундное окно)
+        clean_text = re.sub(r'<img[^>]*>', '', msg.text or '').strip().lower()
+        author_key = str(msg.author.id or msg.author.name or '').strip().lower()
+        time_window = msg.timestamp // 10000  # 10 секунд
+        content_key = f"{author_key}_{clean_text}_{time_window}"
+
+        if content_key in self._processed_content_keys:
+            return
+
+        self._processed_msg_ids[msg.id] = True
+        if len(self._processed_msg_ids) > self._max_processed_ids:
+            self._processed_msg_ids.popitem(last=False)
+
+        self._processed_content_keys[content_key] = True
+        if len(self._processed_content_keys) > self._max_processed_ids:
+            self._processed_content_keys.popitem(last=False)
+
+        self.plugin._chat_history_cache[msg.id] = {
+            "author_id": msg.author.id,
+            "text": msg.text,
+            "timestamp": msg.timestamp
+        }
+        if len(self.plugin._chat_history_cache) > 150:
+            first_key = next(iter(self.plugin._chat_history_cache))
+            self.plugin._chat_history_cache.pop(first_key, None)
 
         from app.core.service_container import container
         bus = container.get("event_bus")
         if bus:
             bus.emit("chat.message_received", msg.to_dict())
 
-    async def stop(self):
-        self._chat_running = False
-        logger.info("YouTube Chat: остановка фонового потока pytchat.")
-
-    async def _resolve_broadcast_id(self) -> str:
-        raw_bid = self.plugin.broadcast_id
-        if not raw_bid:
-            return ""
-        from app.platforms.youtube.plugin import resolve_youtube_live_from_url
-        bid = await resolve_youtube_live_from_url(raw_bid)
-        return bid
-
     def _chat_thread_loop(self):
         last_logged_bid = None
         failed_attempts = 0
+        first_poll_ever = True
 
         while self._chat_running:
             broadcast_id = ""
@@ -263,11 +329,15 @@ class YouTubeChatClient:
                         self._resolve_broadcast_id(), self._main_loop
                     )
                     broadcast_id = future.result(timeout=10)
-            except Exception:
-                broadcast_id = self.plugin.broadcast_id
+            except Exception as ex:
+                logger.debug(f"YouTube Chat: ошибка _resolve_broadcast_id: {ex!r}")
 
-            if not broadcast_id:
-                time.sleep(5)
+            if not broadcast_id or len(broadcast_id) != 11:
+                self._pytchat_active = False
+                if failed_attempts == 0 or failed_attempts % 12 == 0:
+                    logger.debug("YouTube Chat: не удалось определить 11-значный video_id трансляции. Повтор через 10с...")
+                failed_attempts += 1
+                time.sleep(10)
                 continue
 
             if broadcast_id != last_logged_bid:
@@ -275,22 +345,40 @@ class YouTubeChatClient:
                 last_logged_bid = broadcast_id
                 failed_attempts = 0
 
+            httpx_client = None
             try:
-                chat = pytchat.create(video_id=broadcast_id, interruptable=False)
-                first_poll = True
+                # Маршрутизируем pytchat через прокси-сервер (socks5/http) при его наличии
+                proxy_url = http_client.get_proxy_settings()
+                client_kwargs = {
+                    "follow_redirects": True,
+                    "timeout": httpx.Timeout(15.0, connect=10.0, read=15.0)
+                }
+                if proxy_url:
+                    client_kwargs["proxy"] = proxy_url
+
+                httpx_client = httpx.Client(**client_kwargs)
+
+                try:
+                    chat = pytchat.create(video_id=broadcast_id, client=httpx_client, interruptable=False)
+                except TypeError:
+                    chat = pytchat.create(video_id=broadcast_id, interruptable=False)
+
                 poll_count = 0
 
                 while self._chat_running and chat.is_alive():
+                    self._pytchat_active = True
                     data = chat.get()
                     if data and data.items:
                         for c in data.items:
-                            msg = self._parse_message(c, is_history=first_poll)
+                            msg = self._parse_message(c, is_history=first_poll_ever)
                             if msg:
                                 self._main_loop.call_soon_threadsafe(self._emit_message, msg)
-                        first_poll = False
+                        first_poll_ever = False
 
                     poll_count += 1
-                    time.sleep(0.1)
+                    time.sleep(0.2)
+
+                self._pytchat_active = False
 
                 if poll_count > 5:
                     failed_attempts = 0
@@ -298,14 +386,92 @@ class YouTubeChatClient:
                     failed_attempts += 1
 
             except Exception as e:
+                self._pytchat_active = False
                 failed_attempts += 1
-                if failed_attempts == 1:
+                err_str = str(e)
+                if "RECV_PING" in err_str or "CLOSED" in err_str or "LocalProtocolError" in err_str or "RemoteProtocolError" in err_str:
+                    logger.debug(f"YouTube Chat: сетевое переподключение pytchat сокета: {e!r}")
+                elif failed_attempts == 1:
                     logger.warning(f"YouTube Chat: не удалось подключиться к чату {broadcast_id}: {e!r}")
                 elif failed_attempts % 10 == 0:
                     logger.debug(f"YouTube Chat: повторные попытки подключения к {broadcast_id} ({failed_attempts} сбоев)")
+            finally:
+                self._pytchat_active = False
+                if httpx_client is not None:
+                    try:
+                        httpx_client.close()
+                    except Exception:
+                        pass
 
             if not self._chat_running:
                 break
 
             sleep_time = 15 if failed_attempts > 0 else 5
             time.sleep(sleep_time)
+
+    async def _api_chat_poll_loop(self):
+        """Резервный опрос чата через официальный YouTube Data API v3 (liveChat/messages)."""
+        next_page_token = None
+
+        while self._chat_running:
+            try:
+                # Если быстрый клиент pytchat работает и получает сообщения,
+                # отдыхаем и экономую квоту API v3.
+                if self._pytchat_active:
+                    await asyncio.sleep(5)
+                    continue
+
+                if not self.plugin.token:
+                    await asyncio.sleep(10)
+                    continue
+
+                broadcast_id = await self._resolve_broadcast_id()
+                if not broadcast_id or len(broadcast_id) != 11:
+                    await asyncio.sleep(10)
+                    continue
+
+                if not self.plugin.api_client.live_chat_id:
+                    await self.plugin.api_client.fetch_chat_history(broadcast_id)
+
+                live_chat_id = self.plugin.api_client.live_chat_id
+                if not live_chat_id:
+                    await asyncio.sleep(10)
+                    continue
+
+                await self.plugin._ensure_token_valid()
+
+                async with http_client.create_client(timeout=10.0) as client:
+                    url = "https://youtube.googleapis.com/youtube/v3/liveChat/messages"
+                    params = {
+                        "liveChatId": live_chat_id,
+                        "part": "id,snippet,authorDetails",
+                        "maxResults": 200
+                    }
+                    if next_page_token:
+                        params["pageToken"] = next_page_token
+
+                    resp = await client.get(url, headers=self.plugin.api_client.headers, params=params)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        next_page_token = data.get("nextPageToken")
+                        polling_interval = (data.get("pollingIntervalMillis") or 4000) / 1000.0
+
+                        items = data.get("items", [])
+                        if items:
+                            for item in items:
+                                msg = self._parse_api_message(item, is_history=False)
+                                if msg:
+                                    self._emit_message(msg)
+
+                        await asyncio.sleep(max(3.0, polling_interval))
+                    elif resp.status_code == 404:
+                        self.plugin.api_client.live_chat_id = None
+                        next_page_token = None
+                        await asyncio.sleep(10)
+                    else:
+                        await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.debug(f"YouTube Chat API v3 polling: {e!r}")
+                await asyncio.sleep(10)

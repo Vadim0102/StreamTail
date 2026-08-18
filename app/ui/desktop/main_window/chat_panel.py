@@ -16,8 +16,9 @@ from app.utils.text_utils import clean_redirect_links
 from app.utils.icon_manager import get_badge_icon_photo
 from app.utils.paths import get_app_data_dir
 
+
 class EmoteCache:
-    """Ограниченный LRU-кэш картинок эмодзи с полной поддержкой синтаксиса словаря (`in`, `[]`)."""
+    """Ограниченный LRU-кэш картинок эмодзи с поддержкой словаря."""
 
     def __init__(self, max_size: int = 500) -> None:
         self._cache: OrderedDict[str, ImageTk.PhotoImage | None] = OrderedDict()
@@ -42,6 +43,7 @@ class EmoteCache:
     def get(self, url: str, default: ImageTk.PhotoImage | None = None) -> ImageTk.PhotoImage | None:
         return self[url] if url in self._cache else default
 
+
 _emote_cache = EmoteCache(max_size=500)
 
 
@@ -53,11 +55,51 @@ def _get_emote_disk_path(url: str) -> Path:
     return cache_dir / f"{url_hash}.bin"
 
 
-class ChatPanelMixin:
-    """Примесь логики Мультичата с поддержкой дискового кэша эмодзи и динамической очистки."""
+class ChatView(ttk.Frame):
+    """Полнофункциональный переиспользуемый виджет Мультичата."""
+
+    def __init__(self, parent, app_core, main_gui_ref=None, compact_mode=False, *args, **kwargs):
+        super().__init__(parent, *args, **kwargs)
+        self.app_core = app_core
+        self.main_gui_ref = main_gui_ref
+        self.compact_mode = compact_mode
+
+        self.visible_messages = []
+        self.max_display_messages = 300
+        self._sort_timer_id = None
+        self._emote_redraw_timer = None
+
+        self._build_ui()
+        self._subscribe_events()
+
+    def _subscribe_events(self):
+        self.app_core.event_bus.subscribe("chat.message_received", self._on_chat_message_received)
+        self.app_core.event_bus.subscribe("chat.message_deleted", self._on_chat_message_deleted)
+        self.app_core.event_bus.subscribe("chat.user_banned", self._on_chat_user_banned)
+        self.app_core.event_bus.subscribe("chat.message_id_updated", self._on_chat_message_id_updated)
+
+    def unsubscribe_events(self):
+        self.app_core.event_bus.unsubscribe("chat.message_received", self._on_chat_message_received)
+        self.app_core.event_bus.unsubscribe("chat.message_deleted", self._on_chat_message_deleted)
+        self.app_core.event_bus.unsubscribe("chat.user_banned", self._on_chat_user_banned)
+        self.app_core.event_bus.unsubscribe("chat.message_id_updated", self._on_chat_message_id_updated)
+
+    def sync_history_from(self, other_chat_view):
+        """Синхронизирует уже полученные сообщения из другого виджета чата."""
+        if not other_chat_view or not hasattr(other_chat_view, "visible_messages"):
+            return
+        for msg in other_chat_view.visible_messages:
+            self._process_and_render_message(
+                msg["platform"],
+                msg["author"],
+                msg["text"],
+                msg["msg_id"],
+                msg["author_id"],
+                msg["timestamp"],
+                msg.get("badges", [])
+            )
 
     def clear_platform_chat(self, platform: str):
-        """Очищает сообщения только указанной платформы и перерисовывает оставшийся чат."""
         platform = platform.lower()
         self.visible_messages = [
             m for m in self.visible_messages if m.get("platform", "").lower() != platform
@@ -65,31 +107,34 @@ class ChatPanelMixin:
         self._redraw_all_messages()
 
     def clear_all_chat(self):
-        """Очищает весь мультичат полностью."""
         self.visible_messages.clear()
         if hasattr(self, "chat_text") and self.chat_text.winfo_exists():
             self.chat_text.config(state=tk.NORMAL)
             self.chat_text.delete("1.0", tk.END)
             self.chat_text.config(state=tk.DISABLED)
 
-    def _build_chat_tab(self):
-        frame = self.tab_chat
-
-        chat_frame = ttk.Frame(frame)
+    def _build_ui(self):
+        chat_frame = ttk.Frame(self)
         chat_frame.pack(fill=tk.BOTH, expand=True)
+
+        font_size = 8 if self.compact_mode else 10
+        padding = 4 if self.compact_mode else 8
+
+        from app.utils import theme_manager
+        colors = theme_manager.get_theme_colors()
 
         self.chat_text = tk.Text(
             chat_frame,
             wrap=tk.WORD,
-            font=("Segoe UI", 10),
+            font=("Segoe UI", font_size),
             state=tk.DISABLED,
-            background="#1e1e2e",
-            foreground="#cdd6f4",
-            insertbackground="#cdd6f4",
-            selectbackground="#313244",
+            background=colors["field_bg"],
+            foreground=colors["fg"],
+            insertbackground=colors["fg"],
+            selectbackground=colors["select_bg"],
             relief=tk.FLAT,
-            padx=10,
-            pady=10
+            padx=padding,
+            pady=padding
         )
         scrollbar = ttk.Scrollbar(chat_frame, command=self.chat_text.yview)
         self.chat_text.configure(yscrollcommand=scrollbar.set)
@@ -97,27 +142,37 @@ class ChatPanelMixin:
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         self.chat_text.pack(fill=tk.BOTH, expand=True)
 
+        # Теги стилей чата
         self.chat_text.tag_configure("time", foreground="#6c7086")
-        self.chat_text.tag_configure("twitch_name", foreground="#cba6f7", font=("Segoe UI", 10, "bold"))
-        self.chat_text.tag_configure("youtube_name", foreground="#f28c8c", font=("Segoe UI", 10, "bold"))
-        self.chat_text.tag_configure("kick_name", foreground="#8cf290", font=("Segoe UI", 10, "bold"))
-        self.chat_text.tag_configure("rutube_name", foreground="#8ce2f2", font=("Segoe UI", 10, "bold"))
-        self.chat_text.tag_configure("goodgame_name", foreground="#f2b58c", font=("Segoe UI", 10, "bold"))
-        self.chat_text.tag_configure("other_name", foreground="#89b4fa", font=("Segoe UI", 10, "bold"))
         self.chat_text.tag_configure("msg_text", foreground="#cdd6f4")
         self.chat_text.tag_configure("link", foreground="#89b4fa", underline=True)
-        self.chat_text.tag_configure("platform_tag", foreground="#f9e2af", font=("Segoe UI", 9, "bold"))
-        self.chat_text.tag_configure("system", foreground="#fab387", font=("Segoe UI", 9, "italic"))
+        self.chat_text.tag_configure("system", foreground="#fab387", font=("Segoe UI", font_size, "italic"))
+
+        # Платформенные цвета имён
+        self.chat_text.tag_configure("twitch_name", foreground="#cba6f7", font=("Segoe UI", font_size, "bold"))
+        self.chat_text.tag_configure("youtube_name", foreground="#f28c8c", font=("Segoe UI", font_size, "bold"))
+        self.chat_text.tag_configure("kick_name", foreground="#8cf290", font=("Segoe UI", font_size, "bold"))
+        self.chat_text.tag_configure("livevk_name", foreground="#8caef2", font=("Segoe UI", font_size, "bold"))
+        self.chat_text.tag_configure("goodgame_name", foreground="#f2b58c", font=("Segoe UI", font_size, "bold"))
+        self.chat_text.tag_configure("rutube_name", foreground="#8ce2f2", font=("Segoe UI", font_size, "bold"))
+        self.chat_text.tag_configure("other_name", foreground="#89b4fa", font=("Segoe UI", font_size, "bold"))
+
+        self.chat_text.tag_configure("twitch_tag", foreground="#a28cf2", font=("Segoe UI", font_size, "bold"))
+        self.chat_text.tag_configure("youtube_tag", foreground="#f28c8c", font=("Segoe UI", font_size, "bold"))
+        self.chat_text.tag_configure("kick_tag", foreground="#8cf290", font=("Segoe UI", font_size, "bold"))
+        self.chat_text.tag_configure("livevk_tag", foreground="#8caef2", font=("Segoe UI", font_size, "bold"))
+        self.chat_text.tag_configure("goodgame_tag", foreground="#f2b58c", font=("Segoe UI", font_size, "bold"))
+        self.chat_text.tag_configure("rutube_tag", foreground="#8ce2f2", font=("Segoe UI", font_size, "bold"))
+        self.chat_text.tag_configure("other_tag", foreground="#89b4fa", font=("Segoe UI", font_size, "bold"))
 
         self.chat_text.bind("<Button-3>", self.show_chat_context_menu)
         self.chat_text.bind("<Button-2>", self.show_chat_context_menu)
 
-        bottom_container = ttk.Frame(frame, padding=(0, 10, 0, 0))
+        bottom_container = ttk.Frame(self, padding=(0, 4, 0, 0))
         bottom_container.pack(fill=tk.X, side=tk.BOTTOM)
 
-        self.reply_indicator_frame = ttk.Frame(bottom_container, padding=(5, 2, 5, 2))
-        self.reply_label = ttk.Label(self.reply_indicator_frame, text="", font=("Segoe UI", 9, "italic"),
-                                     foreground="#a6e3a1")
+        self.reply_indicator_frame = ttk.Frame(bottom_container, padding=(4, 2, 4, 2))
+        self.reply_label = ttk.Label(self.reply_indicator_frame, text="", font=("Segoe UI", 8, "italic"), foreground="#a6e3a1")
         self.reply_label.pack(side=tk.LEFT)
         ttk.Button(self.reply_indicator_frame, text="✕", command=self.cancel_reply, width=3).pack(side=tk.RIGHT)
 
@@ -130,30 +185,27 @@ class ChatPanelMixin:
             textvariable=self.chat_target_var,
             values=["Все активные", "Twitch", "YouTube", "Kick", "LiveVK", "GoodGame", "Rutube"],
             state="readonly",
-            width=15
+            width=12 if self.compact_mode else 15
         )
-        self.chat_target_combo.pack(side=tk.LEFT, padx=(0, 5))
+        self.chat_target_combo.pack(side=tk.LEFT, padx=(0, 4))
 
-        self.chat_pin_var = tk.BooleanVar(value=False)
-        self.cb_pin = ttk.Checkbutton(input_frame, text="📌", variable=self.chat_pin_var)
-        self.cb_pin.pack(side=tk.LEFT, padx=(0, 5))
+        if not self.compact_mode:
+            self.chat_pin_var = tk.BooleanVar(value=False)
+            self.cb_pin = ttk.Checkbutton(input_frame, text="📌", variable=self.chat_pin_var)
+            self.cb_pin.pack(side=tk.LEFT, padx=(0, 4))
 
         self.chat_input_var = tk.StringVar()
         self.chat_entry = ttk.Entry(input_frame, textvariable=self.chat_input_var)
-        self.chat_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10))
+        self.chat_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         self.chat_entry.bind("<Return>", lambda e: self.send_chat_message_gui())
 
-        self.btn_send_chat = ttk.Button(input_frame, text="Отправить", command=self.send_chat_message_gui)
+        btn_text = "➤" if self.compact_mode else "Отправить"
+        self.btn_send_chat = ttk.Button(input_frame, text=btn_text, command=self.send_chat_message_gui, width=3 if self.compact_mode else None)
         self.btn_send_chat.pack(side=tk.RIGHT)
 
         self.reply_parent_id = None
         self.reply_parent_author = None
         self.reply_platform = None
-
-        self.visible_messages = []
-        self.max_display_messages = 300
-        self._sort_timer_id = None
-        self._emote_redraw_timer = None
 
     def start_reply(self, platform, author_name, msg_id):
         for val in self.chat_target_combo['values']:
@@ -165,7 +217,7 @@ class ChatPanelMixin:
         self.reply_parent_author = author_name
         self.reply_platform = platform
 
-        self.reply_label.config(text=f"↳ Отвечаете @{author_name} на сообщение...")
+        self.reply_label.config(text=f"↳ Отвечаете @{author_name}...")
         self.reply_indicator_frame.pack(fill=tk.X, side=tk.TOP, before=self.chat_entry.master, pady=(0, 2))
 
     def cancel_reply(self):
@@ -188,7 +240,7 @@ class ChatPanelMixin:
         if reply_id:
             self.chat_target_var.set("Все активные")
 
-        if self.chat_pin_var.get():
+        if getattr(self, "chat_pin_var", None) and self.chat_pin_var.get():
             self._pin_next_sent_message = True
             self.chat_pin_var.set(False)
 
@@ -216,18 +268,14 @@ class ChatPanelMixin:
         if raw_ts:
             try:
                 val = int(raw_ts)
-                if val < 10000000000:
-                    timestamp = val * 1000
-                elif val > 10000000000000:
-                    timestamp = val // 1000
-                else:
-                    timestamp = val
+                timestamp = (val * 1000) if val < 10000000000 else ((val // 1000) if val > 10000000000000 else val)
             except Exception:
                 timestamp = int(time.time() * 1000)
         else:
             timestamp = int(time.time() * 1000)
 
-        self.root.after(0, self._process_and_render_message, platform, author_name, text, msg_id, author_id, timestamp, badges)
+        root_win = self.winfo_toplevel()
+        root_win.after(0, self._process_and_render_message, platform, author_name, text, msg_id, author_id, timestamp, badges)
 
     def _process_and_render_message(self, platform, author, text, msg_id, author_id, timestamp, badges=None):
         if msg_id:
@@ -274,11 +322,11 @@ class ChatPanelMixin:
     def _schedule_deferred_sort(self):
         if self._sort_timer_id:
             try:
-                self.root.after_cancel(self._sort_timer_id)
+                self.after_cancel(self._sort_timer_id)
             except Exception:
                 pass
 
-        self._sort_timer_id = self.root.after(1500, self._deferred_sort_and_redraw)
+        self._sort_timer_id = self.after(1500, self._deferred_sort_and_redraw)
 
     def _deferred_sort_and_redraw(self):
         self._sort_timer_id = None
@@ -313,10 +361,9 @@ class ChatPanelMixin:
         self.chat_text.see(tk.END)
 
     def _schedule_redraw(self):
-        """Плавная перерисовка чата при завершении загрузки картинки эмодзи."""
         if getattr(self, "_emote_redraw_timer", None) is not None:
             return
-        self._emote_redraw_timer = self.root.after(150, self._do_emote_redraw)
+        self._emote_redraw_timer = self.after(150, self._do_emote_redraw)
 
     def _do_emote_redraw(self):
         self._emote_redraw_timer = None
@@ -326,7 +373,6 @@ class ChatPanelMixin:
         if url in _emote_cache and _emote_cache[url] is not None:
             return
 
-        # 1. Сначала проверяем постоянный дисковый кэш в AppData (%APPDATA%/StreamTail/cache/emotes)
         disk_path = _get_emote_disk_path(url)
         if disk_path.exists():
             try:
@@ -336,9 +382,8 @@ class ChatPanelMixin:
                     self._store_and_redraw_emote(url, pil_img)
                     return
             except Exception as e:
-                logger.debug(f"ChatPanel: ошибка чтения дискового кэша эмодзи: {e!r}")
+                logger.debug(f"ChatView: ошибка чтения дискового кэша эмодзи: {e!r}")
 
-        # 2. Если на диске нет, скачиваем из сети
         _emote_cache[url] = None
 
         async def _download():
@@ -353,8 +398,6 @@ class ChatPanelMixin:
 
                     if resp.status_code == 200:
                         img_bytes = resp.content
-
-                        # Сохраняем скачанный файл эмодзи на диск навсегда
                         try:
                             disk_path.write_bytes(img_bytes)
                         except Exception:
@@ -363,14 +406,14 @@ class ChatPanelMixin:
                         loop = asyncio.get_running_loop()
                         pil_img = await loop.run_in_executor(None, self._process_emote_pil, img_bytes)
                         if pil_img:
-                            self.root.after(0, self._store_and_redraw_emote, url, pil_img)
+                            root_win = self.winfo_toplevel()
+                            root_win.after(0, self._store_and_redraw_emote, url, pil_img)
             except Exception as e:
-                logger.debug(f"ChatPanel: не удалось загрузить эмодзи {url}: {e!r}")
+                logger.debug(f"ChatView: не удалось загрузить эмодзи {url}: {e!r}")
 
         asyncio.create_task(_download())
 
     def _process_emote_pil(self, img_bytes: bytes) -> Image.Image | None:
-        """Декодирование и изменение размера PIL-картинки в фоновом потоке."""
         try:
             img = Image.open(io.BytesIO(img_bytes))
             img.load()
@@ -380,13 +423,12 @@ class ChatPanelMixin:
             return None
 
     def _store_and_redraw_emote(self, url: str, pil_img: Image.Image):
-        """Создание PhotoImage на главном потоке Tkinter и вызов перерисовки."""
         try:
             photo = ImageTk.PhotoImage(pil_img)
             _emote_cache[url] = photo
             self._schedule_redraw()
         except Exception as e:
-            logger.debug(f"ChatPanel: ошибка создания PhotoImage на главном потоке: {e!r}")
+            logger.debug(f"ChatView: ошибка создания PhotoImage на главном потоке: {e!r}")
 
     def _insert_text_with_links(self, text_segment, colors):
         url_pattern = re.compile(r'https?://[^\s<>"]+', re.IGNORECASE)
@@ -431,7 +473,7 @@ class ChatPanelMixin:
             dt = datetime.fromtimestamp(timestamp / 1000.0)
         except Exception:
             dt = datetime.now()
-        ts = dt.strftime("%H:%M:%S")
+        ts = dt.strftime("%H:%M:%S") if not self.compact_mode else dt.strftime("%H:%M")
 
         start_index = self.chat_text.index("end-1c")
 
@@ -443,13 +485,14 @@ class ChatPanelMixin:
             try:
                 p_photo = plugin.get_icon_photo()
             except Exception as ex:
-                logger.debug(f"ChatPanel: ошибка загрузки иконки для {platform}: {ex!r}")
+                logger.debug(f"ChatView: ошибка загрузки иконки для {platform}: {ex!r}")
 
         if p_photo:
             self.chat_text.image_create(tk.END, image=p_photo, align="center")
             self.chat_text.insert(tk.END, " ")
         else:
-            self.chat_text.insert(tk.END, f"[{platform.upper()}] ", "platform_tag")
+            tag_name = f"{platform}_tag" if f"{platform}_tag" in self.chat_text.tag_names() else "other_tag"
+            self.chat_text.insert(tk.END, f"[{platform.upper()}] ", tag_name)
 
         if badges:
             for b_key in badges:
@@ -461,18 +504,7 @@ class ChatPanelMixin:
                 except Exception:
                     pass
 
-        name_tag = "other_name"
-        if platform == "twitch":
-            name_tag = "twitch_name"
-        elif platform == "youtube":
-            name_tag = "youtube_name"
-        elif platform == "kick":
-            name_tag = "kick_name"
-        elif platform == "rutube":
-            name_tag = "rutube_name"
-        elif platform == "goodgame":
-            name_tag = "goodgame_name"
-
+        name_tag = f"{platform}_name" if f"{platform}_name" in self.chat_text.tag_names() else "other_name"
         self.chat_text.insert(tk.END, f"{author}: ", name_tag)
 
         from app.utils import theme_manager
@@ -532,7 +564,8 @@ class ChatPanelMixin:
         old_id = data.get("old_id")
         new_id = data.get("new_id")
 
-        self.root.after(150, self._update_message_id_gui, platform, old_id, new_id)
+        root_win = self.winfo_toplevel()
+        root_win.after(150, self._update_message_id_gui, platform, old_id, new_id)
 
         if getattr(self, "_pin_next_sent_message", False):
             self._pin_next_sent_message = False
@@ -566,7 +599,6 @@ class ChatPanelMixin:
                 ranges = self.chat_text.tag_ranges(tag)
                 if ranges:
                     self.chat_text.tag_delete(tag)
-                    # Корректно переобновляем ВСЕ фрагменты многострочного сообщения
                     for i in range(0, len(ranges), 2):
                         self.chat_text.tag_add(new_tag, ranges[i], ranges[i + 1])
 
@@ -581,7 +613,8 @@ class ChatPanelMixin:
         platform = data.get("platform", "").lower()
         username = data.get("username")
 
-        self.root.after(0, self._ban_chat_user_gui, platform, username)
+        root_win = self.winfo_toplevel()
+        root_win.after(0, self._ban_chat_user_gui, platform, username)
 
     def _ban_chat_user_gui(self, platform, username):
         for msg in self.visible_messages:
@@ -609,6 +642,31 @@ class ChatPanelMixin:
                 break
         self.chat_text.see(tk.END)
         self.chat_text.config(state=tk.DISABLED)
+
+    def _toggle_tts_ignore(self, author_name: str):
+        """Добавляет или удаляет пользователя из списка игнорирования TTS."""
+        tts_cfg = self.app_core.config.setdefault("tts", {})
+        ignored_users = tts_cfg.get("ignored_users", [])
+        if not isinstance(ignored_users, list):
+            ignored_users = []
+
+        clean_name = author_name.strip().lstrip("@")
+        lower_name = clean_name.lower()
+
+        new_ignored = [u for u in ignored_users if u.lower() != lower_name]
+
+        if len(new_ignored) == len(ignored_users):
+            new_ignored.append(clean_name)
+            msg = f"Пользователь @{clean_name} добавлен в список игнорирования TTS."
+        else:
+            msg = f"Пользователь @{clean_name} удалён из списка игнорирования TTS."
+
+        tts_cfg["ignored_users"] = new_ignored
+
+        from app.utils.config import save_config
+        save_config(self.app_core.config)
+
+        messagebox.showinfo("TTS Игнорирование", msg)
 
     def show_chat_context_menu(self, event):
         click_index = self.chat_text.index(f"@{event.x},{event.y}")
@@ -653,7 +711,8 @@ class ChatPanelMixin:
             else:
                 text_content = whole_line.strip()
 
-        menu = tk.Menu(self.root, tearoff=0)
+        root_win = self.winfo_toplevel()
+        menu = tk.Menu(root_win, tearoff=0)
 
         if clicked_url:
             menu.add_command(
@@ -662,7 +721,7 @@ class ChatPanelMixin:
             )
             menu.add_command(
                 label="📋 Копировать ссылку",
-                command=lambda u=clicked_url: self.root.clipboard_clear() or self.root.clipboard_append(u)
+                command=lambda u=clicked_url: root_win.clipboard_clear() or root_win.clipboard_append(u)
             )
             menu.add_separator()
 
@@ -690,7 +749,7 @@ class ChatPanelMixin:
         if is_self:
             menu.add_command(
                 label="📋 Копировать никнейм",
-                command=lambda: self.root.clipboard_clear() or self.root.clipboard_append(author_name)
+                command=lambda: root_win.clipboard_clear() or root_win.clipboard_append(author_name)
             )
         else:
             menu.add_command(
@@ -698,15 +757,34 @@ class ChatPanelMixin:
                 command=lambda: self.start_reply(platform, author_name, msg_id)
             )
             menu.add_separator()
+
+            # Быстрое включение / отключение пользователя в списках TTS
+            tts_cfg = self.app_core.config.get("tts", {})
+            ignored_users = tts_cfg.get("ignored_users", [])
+            if not isinstance(ignored_users, list):
+                ignored_users = []
+
+            is_tts_ignored = author_name.lower() in [u.lower() for u in ignored_users]
+            if is_tts_ignored:
+                menu.add_command(
+                    label=f"🔊 Включить в TTS (@{author_name})",
+                    command=lambda: self._toggle_tts_ignore(author_name)
+                )
+            else:
+                menu.add_command(
+                    label=f"🔇 Игнорировать в TTS (@{author_name})",
+                    command=lambda: self._toggle_tts_ignore(author_name)
+                )
+
             menu.add_command(
                 label="📋 Копировать никнейм",
-                command=lambda: self.root.clipboard_clear() or self.root.clipboard_append(author_name)
+                command=lambda: root_win.clipboard_clear() or root_win.clipboard_append(author_name)
             )
 
         if text_content:
             menu.add_command(
                 label="📋 Копировать текст сообщения",
-                command=lambda: self.root.clipboard_clear() or self.root.clipboard_append(text_content)
+                command=lambda: root_win.clipboard_clear() or root_win.clipboard_append(text_content)
             )
 
         can_moderate_msg = not msg_id.startswith("echo_")
@@ -777,7 +855,8 @@ class ChatPanelMixin:
         platform = data.get("platform")
         msg_id = data.get("msg_id")
 
-        self.root.after(0, self._delete_chat_message_gui, platform, msg_id)
+        root_win = self.winfo_toplevel()
+        root_win.after(0, self._delete_chat_message_gui, platform, msg_id)
 
     def _delete_chat_message_gui(self, platform, msg_id):
         for msg in self.visible_messages:

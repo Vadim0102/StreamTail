@@ -1,11 +1,57 @@
 import sys
+import logging
 from loguru import logger
 from app.utils.paths import get_app_data_dir
+
+# Список шумящих сторонних библиотек
+NOISY_LOGGERS = [
+    "asyncio",
+    "httpcore",
+    "httpx",
+    "websockets",
+    "urllib3",
+    "PIL",
+    "uvicorn",
+    "uvicorn.access",
+    "uvicorn.error",
+    "hpack",
+    "charset_normalizer",
+    "pytchat",
+]
 
 # Очищаем дефолтные обработчики Loguru
 logger.remove()
 
-# Добавляем вывод в консоль, только если поток stdout существует и доступен для записи
+
+# Перенаправление и фильтрация стандартных логов Python в Loguru
+class InterceptHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        # Игнорируем технический трассировочный спам сторонних библиотек ниже уровня WARNING
+        if any(record.name.startswith(noisy) for noisy in NOISY_LOGGERS):
+            if record.levelno < logging.WARNING:
+                return
+
+        try:
+            level = logger.level(record.levelname).name
+        except ValueError:
+            level = record.levelno
+
+        frame, depth = sys._getframe(6), 6
+        while frame and frame.f_code.co_filename == logging.__file__:
+            frame = frame.f_back
+            depth += 1
+
+        logger.opt(depth=depth, exception=record.exc_info).log(level, record.getMessage())
+
+
+# Настраиваем перехват логирования
+logging.basicConfig(handlers=[InterceptHandler()], level=logging.INFO, force=True)
+
+# Глушим технические логи системных библиотек
+for noisy_logger_name in NOISY_LOGGERS:
+    logging.getLogger(noisy_logger_name).setLevel(logging.WARNING)
+
+# Вывод в консоль
 if sys.stdout is not None and hasattr(sys.stdout, "write"):
     try:
         logger.add(
@@ -31,7 +77,6 @@ try:
         diagnose=True
     )
 except Exception as e:
-    # Резервный вывод ошибки инициализации в stderr, если он доступен
     if sys.stderr is not None and hasattr(sys.stderr, "write"):
         sys.stderr.write(f"Failed to initialize file logger: {e}\n")
 

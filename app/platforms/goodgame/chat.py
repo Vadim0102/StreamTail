@@ -8,6 +8,7 @@ from collections import OrderedDict
 import websockets
 from app.core.schemas import ChatMessage, ChatAuthor
 from app.utils import http_client
+from app.utils.reconnect import ReconnectBackoff
 from app.utils.logger import logger
 
 # Регулярное выражение для поиска кодов смайлов GoodGame вида :smile_name:
@@ -45,6 +46,7 @@ class GoodGameChatClient:
         self._is_authenticated = False
         self._processed_msg_ids = OrderedDict()
         self._max_processed_ids = 1000
+        self._history_loaded_once = False
 
     async def start(self):
         if self._running:
@@ -256,7 +258,7 @@ class GoodGameChatClient:
         logger.info(f"GoodGame Chat: Выполнен вход и запрос истории канала {channel_id}")
 
     async def _websocket_loop(self):
-        backoff = 5
+        backoff = ReconnectBackoff(initial=5, max_backoff=120, label="GoodGame Chat")
 
         while self._running:
             self._is_authenticated = False
@@ -299,7 +301,7 @@ class GoodGameChatClient:
                     ws = await websockets.connect(url, ssl=ssl_context, **connect_kwargs)
 
                 self._ws = ws
-                backoff = 5
+                backoff.reset()
 
                 self._ping_task = asyncio.create_task(self._ping_loop())
 
@@ -315,9 +317,8 @@ class GoodGameChatClient:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.error(f"GoodGame Chat: сбой сокета: {e!r}. Реконнект через {backoff}с...")
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 120)
+                logger.error(f"GoodGame Chat: сбой сокета: {e!r}. Реконнект через {backoff.current}с...")
+                await backoff.wait()
             finally:
                 self._is_authenticated = False
                 if self._ping_task:
@@ -330,7 +331,7 @@ class GoodGameChatClient:
         msg_data = data.get("data") or {}
 
         if msg_type == "welcome":
-            logger.info("GoodGame Chat: Сосоединение установлено (welcome).")
+            logger.info("GoodGame Chat: Соединение установлено (welcome).")
             asyncio.create_task(self._send_initial_commands())
             return
 
@@ -356,10 +357,18 @@ class GoodGameChatClient:
             return
 
         if msg_type in ("message", "welcome_data", "channel_history"):
-            is_history_msg = msg_type in ("welcome_data", "channel_history")
+            is_bulk_history = msg_type in ("welcome_data", "channel_history")
+            # Помечаем "историческими" только сообщения самой первой загрузки
+            # истории за время жизни клиента. При последующих реконнектах тот же
+            # запрос истории используется лишь для докачки пропущенных во время
+            # разрыва live-сообщений — их нужно обработать как обычные, свежие,
+            # а не молча проглотить как "старые". Защита от повторной обработки
+            # уже виденных сообщений обеспечивается дедупом по msg_id ниже.
+            is_history_msg = is_bulk_history and not self._history_loaded_once
             messages = []
-            if msg_type in ("welcome_data", "channel_history"):
+            if is_bulk_history:
                 messages = msg_data.get("messages", [])
+                self._history_loaded_once = True
                 from app.core.service_container import container
                 bus = container.get("event_bus")
                 if bus:

@@ -5,6 +5,7 @@ import tempfile
 import os
 from collections import OrderedDict
 from app.utils.logger import logger
+from app.utils.log_redact import redact
 
 try:
     import edge_tts
@@ -17,7 +18,6 @@ except ImportError:
 
 
 def get_output_audio_devices() -> list:
-    """Возвращает список доступных устройств вывода звука."""
     devices = []
     if not TTS_AVAILABLE:
         return devices
@@ -64,10 +64,15 @@ class TTSService:
         if self._history_log_timer:
             self._history_log_timer.cancel()
             self._history_log_timer = None
-        if self.worker_task:
+        self.clear_queue()
+        if TTS_AVAILABLE:
+            try:
+                sd.stop()
+            except Exception:
+                pass
+        if self.worker_task and not self.worker_task.done():
             self.worker_task.cancel()
             self.worker_task = None
-        self.clear_queue()
         logger.info("🔊 TTS Сервис остановлен.")
 
     def clear_queue(self):
@@ -78,8 +83,13 @@ class TTSService:
             except Exception:
                 break
 
+        if TTS_AVAILABLE:
+            try:
+                sd.stop()
+            except Exception as e:
+                logger.debug(f"TTS: ошибка остановки sounddevice: {e!r}")
+
     def _schedule_history_summary(self):
-        """Запускает таймер на 1 секунду для вывода одной сводной строчки в лог."""
         if self._history_log_timer is not None:
             self._history_log_timer.cancel()
         try:
@@ -98,13 +108,15 @@ class TTSService:
         if not data or not isinstance(data, dict):
             return
 
-        # 1. Глобальная проверка включения TTS
-        if not self.config.get("enabled", False):
+        if not self.config.get("enabled", False) or not self.running:
             return
 
-        # 2. ИГНОРИРУЕМ ВСЮ ИСТОРИЮ И СТАРЫЕ СООБЩЕНИЯ (Группируем лог в одну строчку)
+        # Игнорируем историю. Для защиты от clock drift порог старых сообщений расширен до 30 сек
         msg_ts = data.get("timestamp", 0)
-        is_old = bool(msg_ts and msg_ts < (self.start_time_ms - 3000))
+        is_old = False
+        if msg_ts and self.start_time_ms:
+            is_old = (msg_ts < (self.start_time_ms - 30000))
+
         if data.get("is_history") or is_old:
             self._skipped_history_count += 1
             self._schedule_history_summary()
@@ -113,14 +125,19 @@ class TTSService:
         platform = str(data.get("platform", "")).lower()
         author_data = data.get("author", {})
         author_name = author_data.get("name", "Пользователь")
-        text = str(data.get("text", "")).strip()
+        raw_text = str(data.get("text", "")).strip()
 
-        # 3. Проверка фильтра платформ
+        clean_text = re.sub(r'<img[^>]*>', '', raw_text)
+        clean_text = re.sub(r'https?://\S+', '', clean_text)
+        clean_text = re.sub(r'\s+', ' ', clean_text).strip()
+
+        if not clean_text:
+            return
+
         platforms_cfg = self.config.get("platforms", {})
         if not platforms_cfg.get(platform, True):
             return
 
-        # 4. Проверка пропуска ботов
         if self.config.get("skip_bots", True):
             clean_author = author_name.lstrip("@")
             lower_author = clean_author.lower()
@@ -131,54 +148,54 @@ class TTSService:
             if "bot" in badges:
                 return
 
-        # 5. Проверка пропуска команд чата (начинающихся с ! и /)
-        if self.config.get("skip_commands", True) and (text.startswith("!") or text.startswith("/")):
-            logger.debug(f"TTS: пропущена чат-команда '{text}' от {author_name}")
+        if self.config.get("skip_commands", True) and (clean_text.startswith("!") or clean_text.startswith("/")):
+            logger.debug(f"TTS: пропущена чат-команда '{clean_text}' от {author_name}")
             return
 
-        # 6. Проверка черного списка пользователей
         blacklist_raw = self.config.get("blacklisted_users", "")
         if blacklist_raw:
             blacklisted = [u.strip().lower() for u in blacklist_raw.split(",") if u.strip()]
             if author_name.lower() in blacklisted:
                 return
 
-        # 7. Проверка регулярных выражений (Regex)
+        ignored_list = self.config.get("ignored_users", [])
+        if isinstance(ignored_list, list):
+            ignored_lower = [u.strip().lower() for u in ignored_list if u]
+            if author_name.lower() in ignored_lower:
+                logger.debug(f"TTS: пропущен пользователь @{author_name} (из списка игнорирования ПКМ)")
+                return
+
         regex_pat = self.config.get("regex_filter", "").strip()
         if regex_pat:
             try:
-                if re.search(regex_pat, text, re.IGNORECASE):
+                if re.search(regex_pat, clean_text, re.IGNORECASE):
                     return
             except Exception:
                 pass
 
-        # 8. Проверка повторов сообщений
         if self.config.get("skip_duplicates", True):
             cooldown = self.config.get("duplicate_cooldown", 15)
             now = time.time()
-            clean_key = text.lower()
+            clean_key = clean_text.lower()
             if clean_key in self.seen_texts:
                 last_time = self.seen_texts[clean_key]
                 if now - last_time < cooldown:
-                    logger.debug(f"TTS: пропущен повтор сообщения '{text}' от @{author_name}")
+                    logger.debug(f"TTS: пропущен повтор сообщения '{clean_text}' от @{author_name}")
                     return
             self.seen_texts[clean_key] = now
             if len(self.seen_texts) > 200:
                 self.seen_texts.popitem(last=False)
 
-        # 9. Форматирование шаблона фраз
         if self.config.get("read_author", True):
             template = self.config.get("template", "{author} пишет: {text}")
-            formatted_text = template.format(author=author_name, text=text)
+            formatted_text = template.format(author=author_name, text=clean_text)
         else:
-            formatted_text = text
+            formatted_text = clean_text
 
-        # 10. Обрезка максимальной длины
         max_len = self.config.get("max_length", 150)
         if len(formatted_text) > max_len:
             formatted_text = formatted_text[:max_len] + "..."
 
-        # 11. Проверка лимита очереди
         max_queue = self.config.get("max_queue", 10)
         if self.queue.qsize() >= max_queue:
             logger.debug(f"TTS: Очередь переполнена ({self.queue.qsize()}/{max_queue}). Сообщение пропущено.")
@@ -200,6 +217,10 @@ class TTSService:
         while self.running:
             try:
                 phrase = await self.queue.get()
+                if not self.running:
+                    self.queue.task_done()
+                    break
+
                 voice = self.config.get("voice", "ru-RU-DmitryNeural")
                 rate = self.config.get("rate", "+0%")
                 volume = self.config.get("volume", "+0%")
@@ -211,19 +232,38 @@ class TTSService:
                 break
             except Exception as e:
                 logger.debug(f"TTS worker error: {e!r}")
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.3)
 
     async def _play_speech(self, text: str, voice: str, rate: str, volume: str, device_name: str):
-        if not TTS_AVAILABLE or not text:
+        if not TTS_AVAILABLE or not text or not self.running:
             return
 
         tmp_path = None
         try:
-            communicate = edge_tts.Communicate(text, voice, rate=rate, volume=volume)
+            if not self.running:
+                return
+
+            from app.utils.http_client import get_proxy_settings
+            # У TTS может быть собственный прокси (app_config.platforms.tts.proxy_url),
+            # который приоритетнее общего app.proxy_url — см. пояснение у предупреждения
+            # ниже про несовместимость edge-tts с SOCKS5.
+            proxy_url = get_proxy_settings("tts")
+
+            communicate = edge_tts.Communicate(
+                text,
+                voice,
+                rate=rate,
+                volume=volume,
+                proxy=proxy_url
+            )
+
             with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp_file:
                 tmp_path = tmp_file.name
 
             await communicate.save(tmp_path)
+
+            if not self.running:
+                return
 
             device_id = None
             if device_name and device_name != "По умолчанию":
@@ -236,8 +276,47 @@ class TTSService:
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(None, self._read_and_play_audio_sync, tmp_path, device_id)
 
+        except asyncio.CancelledError:
+            if TTS_AVAILABLE:
+                try:
+                    sd.stop()
+                except Exception:
+                    pass
+            raise
         except Exception as e:
-            logger.debug(f"TTS synthesis/playback error: {e!r}")
+            err_msg = str(e)
+            if "ClientConnectorError" in str(type(e)) or "ConnectionResetError" in err_msg or "Cannot connect" in err_msg:
+                # Раньше это предупреждение всегда советовало "указать прокси" — даже
+                # когда общий прокси уже настроен и рабочий (используется чатами
+                # Twitch/VK). Причина в том, что edge-tts синтезирует речь через
+                # aiohttp, а aiohttp умеет ходить только через HTTP(S)-прокси: строка
+                # вида socks5://... либо тихо игнорируется, либо валит соединение —
+                # именно это и происходило здесь. Сообщение теперь называет
+                # настоящую причину и не вводит в заблуждение, если прокси уже стоит.
+                if proxy_url:
+                    scheme = proxy_url.split(":", 1)[0].lower()
+                    if scheme.startswith("socks"):
+                        logger.warning(
+                            "🔊 TTS: Серверы синтеза Microsoft недоступны напрямую, а настроенный прокси "
+                            f"({scheme}) не поддерживается движком озвучки — он умеет работать только "
+                            "через HTTP/HTTPS-прокси. Укажите отдельный HTTP(S)-прокси для TTS "
+                            "(app_config.platforms.tts.proxy_url) или общий прокси в формате http(s)://."
+                        )
+                    else:
+                        logger.warning(
+                            f"🔊 TTS: Не удалось подключиться к серверам синтеза Microsoft через прокси {scheme}. "
+                            "Проверьте его доступность в Настройках StreamTail."
+                        )
+                else:
+                    logger.warning(
+                        "🔊 TTS: Серверы синтеза Microsoft заблокированы провайдером или сбросили соединение. "
+                        "Укажите SOCKS5/HTTP прокси в Настройках StreamTail!"
+                    )
+            else:
+                # repr(e) у сетевых исключений edge-tts обычно содержит полный wss://
+                # URL с TrustedClientToken/Sec-MS-GEC/ConnectionId — это токены доступа
+                # к сервису синтеза речи, им не место в файле логов в открытом виде.
+                logger.debug(f"TTS synthesis/playback error: {redact(repr(e))}")
         finally:
             if tmp_path and os.path.exists(tmp_path):
                 try:
@@ -246,6 +325,8 @@ class TTSService:
                     pass
 
     def _read_and_play_audio_sync(self, tmp_path: str, device_id):
+        if not self.running:
+            return
         try:
             data, samplerate = sf.read(tmp_path)
             sd.play(data, samplerate, device=device_id)

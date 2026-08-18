@@ -3,6 +3,7 @@ import time
 import httpx
 from app.core.schemas import ChatMessage, ChatAuthor
 from app.utils import http_client
+from app.utils.reconnect import ReconnectBackoff
 from app.utils.logger import logger
 
 
@@ -79,16 +80,13 @@ class RutubeChatClient:
                     if b.get("status") in ("live", "actual", "wait", "online"):
                         self.plugin._auto_broadcast_id = b["id"]
                         return b["id"]
-                first_bid = broadcasts[0]["id"]
-                self.plugin._auto_broadcast_id = first_bid
-                return first_bid
         except Exception as e:
             logger.debug(f"RUTUBE Chat: ошибка автоопределения broadcast_id: {e!r}")
 
         return ""
 
     async def _poll_loop(self):
-        backoff = 3
+        backoff = ReconnectBackoff(initial=3, max_backoff=60, label="RUTUBE Chat")
         initial_history_loaded = False
 
         while self._running:
@@ -103,18 +101,28 @@ class RutubeChatClient:
                     initial_history_loaded = True
 
                 await self._poll_chat(broadcast_id)
-                backoff = 3
+                backoff.reset()
                 await asyncio.sleep(3)
 
             except asyncio.CancelledError:
                 break
-            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.NetworkError) as e:
-                logger.debug(f"RUTUBE Chat: сетевое переподключение (сброс соединения сервером): {e!r}")
-                await asyncio.sleep(2)
+            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.NetworkError, httpx.TimeoutException, httpx.HTTPError) as e:
+                # Раньше здесь был фиксированный sleep(2) без учёта backoff.wait() —
+                # при затяжном сбое на стороне RUTUBE (или сети) это превращалось
+                # в бесконечный цикл опроса раз в ~2-5 секунд часами напролёт
+                # (см. логи: сотни подряд идущих "сетевое переподключение" без
+                # роста интервала), что только усугубляло ситуацию лишней нагрузкой
+                # на и без того недоступный сервер. Теперь используется тот же
+                # экспоненциальный backoff, что и для прочих ошибок, с сбросом
+                # после первого успешного опроса.
+                logger.debug(
+                    f"RUTUBE Chat: сетевое переподключение (сброс соединения сервером): {e!r}. "
+                    f"Реконнект через {backoff.current}с..."
+                )
+                await backoff.wait()
             except Exception as e:
-                logger.error(f"RUTUBE Chat: ошибка опроса: {e!r}. Реконнект через {backoff}с...")
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 60)
+                logger.error(f"RUTUBE Chat: ошибка опроса: {e!r}. Реконнект через {backoff.current}с...")
+                await backoff.wait()
 
     async def _fetch_initial_history(self, broadcast_id: str):
         url = f"https://rutube.ru/api/chat/{broadcast_id}"

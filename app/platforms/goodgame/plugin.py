@@ -70,7 +70,7 @@ class GoodGamePlugin(BasePlugin):
 
         if self.token:
             try:
-                async with http_client.create_client(timeout=10.0) as client:
+                async with http_client.create_client(timeout=15.0) as client:
                     resp = await client.get("https://goodgame.ru/api/4/user", headers=self.headers)
                     if resp.status_code == 200:
                         data = resp.json()
@@ -196,8 +196,6 @@ class GoodGamePlugin(BasePlugin):
             return val.strip().lower() in ("1", "true", "online", "yes", "live")
         return bool(val)
 
-    # ── Чтение статуса ────────────────────────────────────────────────────────
-
     async def get_status(self):
         status = {"is_live": False, "viewers": 0, "title": "", "game": ""}
 
@@ -205,6 +203,8 @@ class GoodGamePlugin(BasePlugin):
             await self._auto_fetch_user_profile()
 
         slug = self.channel_slug
+        if not slug:
+            return status
 
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
@@ -228,8 +228,7 @@ class GoodGamePlugin(BasePlugin):
                                 "title": data.get("title") or "",
                                 "game": data.get("gameObj", {}).get("title", "") if isinstance(data.get("gameObj"), dict) else ""
                             })
-                            if is_online:
-                                return status
+                            return status
 
                 stream_id = await self._get_stream_id(client)
                 if stream_id:
@@ -246,35 +245,14 @@ class GoodGamePlugin(BasePlugin):
                                 "title": stream.get("title") or "",
                                 "game": stream.get("gameObj", {}).get("title", "") if isinstance(stream.get("gameObj"), dict) else ""
                             })
-                            if is_online:
-                                return status
-
-                if slug:
-                    url_legacy = f"https://goodgame.ru/api/getchannelstatus?id={slug}&fmt=json"
-                    resp_leg = await client.get(url_legacy, headers=headers)
-                    if resp_leg.status_code == 200:
-                        data = resp_leg.json()
-                        if isinstance(data, dict):
-                            channel_data = data.get(slug) or (next(iter(data.values())) if data else {})
-                            if isinstance(channel_data, dict):
-                                st_val = channel_data.get("status") or channel_data.get("channel_status")
-                                is_online = self._parse_is_online(st_val)
-                                try:
-                                    viewers_cnt = int(channel_data.get("viewers", 0))
-                                except Exception:
-                                    viewers_cnt = 0
-                                status.update({
-                                    "is_live": is_online,
-                                    "viewers": viewers_cnt,
-                                    "title": channel_data.get("title") or status["title"],
-                                    "game": channel_data.get("game") or status["game"]
-                                })
+                            return status
 
         except Exception as e:
-            logger.error(f"GoodGame: ошибка получения статуса: {e!r}")
-        return status
+            err_text = "Таймаут соединения" if "Timeout" in type(e).__name__ else f"{e!r}"
+            logger.debug(f"GoodGame: ошибка получения статуса: {err_text}")
+            raise
 
-    # ── Запись ────────────────────────────────────────────────────────────────
+        return status
 
     async def set_title(self, title: str) -> str:
         if not self.token:
@@ -329,8 +307,6 @@ class GoodGamePlugin(BasePlugin):
 
         await self._auto_fetch_user_profile()
         return self.channel_slug
-
-    # ── Методы чата ──
 
     async def start_chat_listener(self):
         await self.chat_client.start()

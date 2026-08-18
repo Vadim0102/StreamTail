@@ -9,6 +9,8 @@ import websockets
 
 from app.core.schemas import ChatMessage, ChatAuthor
 from app.utils import http_client
+from app.utils.reconnect import ReconnectBackoff
+from app.utils.log_redact import redact_proxy_url
 from app.utils.logger import logger
 from collections import OrderedDict
 
@@ -472,7 +474,7 @@ class LiveVKChatClient:
         return chat_channels, ws_token
 
     async def _websocket_loop(self):
-        backoff = 5
+        backoff = ReconnectBackoff(initial=5, max_backoff=120, label="VK Live Chat")
 
         while self._chat_running:
             try:
@@ -509,7 +511,7 @@ class LiveVKChatClient:
 
                 proxy = http_client.get_proxy_settings()
                 if proxy:
-                    logger.debug(f"VK Live Chat: сокет туннелируется через прокси {proxy}")
+                    logger.debug(f"VK Live Chat: сокет туннелируется через прокси {redact_proxy_url(proxy)}")
                     sock = await asyncio.get_running_loop().run_in_executor(
                         None, http_client.connect_via_proxy_sync, "pubsub.live.vkvideo.ru", 443, proxy
                     )
@@ -532,7 +534,7 @@ class LiveVKChatClient:
                     )
 
                 self._ws = ws
-                backoff = 5
+                backoff.reset()
 
                 connect_body = {
                     "token": ws_token,
@@ -544,7 +546,17 @@ class LiveVKChatClient:
                 logger.debug("VK Live Chat: Отправлен connect-фрейм с глобальным JWT.")
 
                 raw_connect_resp = await ws.recv()
-                if raw_connect_resp in ("{}", "[]"):
+                while raw_connect_resp in ("{}", "[]"):
+                    # "{}" от сервера в любой момент — это server-side PING по протоколу
+                    # Centrifugo, а не пустой технический фрейм. Раньше он тут просто
+                    # отбрасывался без ответного PONG ("{}"), из-за чего сервер, не
+                    # дождавшись PONG, закрывал сокет кодом 3012 "no pong" уже через
+                    # несколько секунд после успешного connect/subscribe.
+                    if raw_connect_resp == "{}":
+                        try:
+                            await ws.send("{}")
+                        except Exception:
+                            pass
                     raw_connect_resp = await ws.recv()
 
                 resp_data = json.loads(raw_connect_resp)
@@ -560,7 +572,14 @@ class LiveVKChatClient:
                 for idx, channel_name in enumerate(chat_channels, start=2):
                     await ws.send(json.dumps({"id": idx, "subscribe": {"channel": channel_name}}))
                     raw_sub_resp = await ws.recv()
-                    if raw_sub_resp in ("{}", "[]"):
+                    while raw_sub_resp in ("{}", "[]"):
+                        # См. комментарий выше про PING во время connect — та же проблема
+                        # может возникнуть и во время фазы подписки на каналы.
+                        if raw_sub_resp == "{}":
+                            try:
+                                await ws.send("{}")
+                            except Exception:
+                                pass
                         raw_sub_resp = await ws.recv()
 
                     sub_data = json.loads(raw_sub_resp)
@@ -592,12 +611,14 @@ class LiveVKChatClient:
                     elif isinstance(data, dict):
                         await self._handle_websocket_message(data)
 
+
             except asyncio.CancelledError:
                 break
+
             except Exception as e:
-                logger.error(f"VK Live Chat: сбой веб-сокета: {e!r}. Реконнект через {backoff}с...")
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 120)
+                logger.error(f"VK Live Chat: сбой веб-сокета: {e!r}. Реконнект через {backoff.current}с...")
+                await backoff.wait()
+
             finally:
                 self._ws = None
 

@@ -10,6 +10,9 @@ def get_token(platform: str) -> Optional[dict]:
     return db.get_token(platform)
 
 def set_token(platform: str, data: dict):
+    existing = db.get_token(platform)
+    if existing == data:
+        return
     db.set_token(platform, data)
     logger.debug(f"TokenStore: токен для '{platform}' сохранён в БД.")
 

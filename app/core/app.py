@@ -19,8 +19,6 @@ from app.utils.logger import logger
 
 
 class StreamTailApp:
-    """Главный оркестратор приложения StreamTail."""
-
     def __init__(self) -> None:
         self._is_shutdown = False
         self.start_time_ms = int(time.time() * 1000)
@@ -57,7 +55,6 @@ class StreamTailApp:
 
         self._setup_event_subscriptions()
 
-        # Включение активных плагинов
         platform_config = self.config.get("platforms", {})
         for name, plugin in self.plugin_manager.all().items():
             if platform_config.get(name.lower(), {}).get("enabled", True):
@@ -74,7 +71,8 @@ class StreamTailApp:
             if not data or not isinstance(data, dict) or data.get("is_history"):
                 return False
             msg_ts = data.get("timestamp", 0)
-            return not (msg_ts and msg_ts < (self.start_time_ms - 5000))
+            # Допуск рассинхронизации часов до 30 секунд
+            return not (msg_ts and msg_ts < (self.start_time_ms - 30000))
 
         self.event_bus.subscribe(
             EventType.CHAT_MESSAGE_RECEIVED,
@@ -135,6 +133,31 @@ class StreamTailApp:
                 if was_enabled and hasattr(plugin, "stop_chat_listener"):
                     asyncio.create_task(plugin.stop_chat_listener())
 
+    async def restart_platform_chat(self, platform_name: str) -> None:
+        plugin = self.plugin_manager.get(platform_name)
+        if plugin:
+            if hasattr(plugin, "stop_chat_listener"):
+                await plugin.stop_chat_listener()
+            if plugin.enabled and hasattr(plugin, "start_chat_listener"):
+                await plugin.start_chat_listener()
+
+    async def restart_all_chats(self) -> None:
+        stop_tasks = [
+            plugin.stop_chat_listener()
+            for plugin in self.plugin_manager.all().values()
+            if hasattr(plugin, "stop_chat_listener")
+        ]
+        if stop_tasks:
+            await asyncio.gather(*stop_tasks, return_exceptions=True)
+
+        start_tasks = [
+            plugin.start_chat_listener()
+            for plugin in self.plugin_manager.all().values()
+            if plugin.enabled and hasattr(plugin, "start_chat_listener")
+        ]
+        if start_tasks:
+            await asyncio.gather(*start_tasks, return_exceptions=True)
+
     async def shutdown_async(self) -> None:
         if self._is_shutdown:
             return
@@ -167,11 +190,9 @@ class StreamTailApp:
             return
         self._is_shutdown = True
 
-        # Синхронная часть остановки
         self.scheduler.stop()
         self.tts_service.stop()
 
-        # Отменяем все фоновые задачи (async_tkinter_loop сам завершит цикл)
         try:
             loop = asyncio.get_event_loop()
             if loop and loop.is_running():

@@ -1,8 +1,14 @@
 import json
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
+from app.utils import db
 from app.utils.logger import logger
 
 router = APIRouter()
+
+
+def _configured_overlay_token() -> str:
+    config = db.get_setting("app_config") or {}
+    return (config.get("app", {}) or {}).get("overlay_token", "").strip()
 
 
 class ChatWebSocketManager:
@@ -31,6 +37,13 @@ ws_manager = ChatWebSocketManager()
 @router.websocket("/api/chat/ws")
 async def chat_websocket_endpoint(websocket: WebSocket):
     from app.ui.web.server import get_core_app
+
+    required_token = _configured_overlay_token()
+    if required_token and websocket.query_params.get("token", "") != required_token:
+        logger.warning("Web Chat WS: подключение отклонено — неверный overlay_token.")
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
     await ws_manager.connect(websocket)
     try:
         while True:
@@ -42,7 +55,23 @@ async def chat_websocket_endpoint(websocket: WebSocket):
                 core_app = get_core_app()
 
                 if core_app:
-                    if action == "delete" and platform:
+                    # 1. Отправка ответа в чат через сокет
+                    if action == "send" and platform:
+                        text = payload.get("text", "")
+                        reply_to = payload.get("reply_to")
+                        if text:
+                            await core_app.chat_service.send_message(
+                                platform=platform.lower(),
+                                text=text,
+                                reply_parent_id=reply_to
+                            )
+                    # 2. Массовая отправка
+                    elif action == "send_global":
+                        text = payload.get("text", "")
+                        if text:
+                            await core_app.chat_service.send_global_message(text)
+                    # 3. Модерация
+                    elif action == "delete" and platform:
                         msg_id = payload.get("msg_id")
                         await core_app.chat_service.delete_message(platform, msg_id)
                     elif action == "timeout" and platform:
@@ -53,11 +82,11 @@ async def chat_websocket_endpoint(websocket: WebSocket):
                         user_id = payload.get("user_id")
                         await core_app.chat_service.ban_user(platform, user_id)
             except Exception as e:
-                logger.debug(f"Web Chat WS: ошибка разбора команды: {e!r}")
+                logger.debug(f"Web Chat WS: ошибка обработки входящей команды: {e!r}")
     except WebSocketDisconnect:
         ws_manager.disconnect(websocket)
 
 
 async def broadcast_chat_message_to_web(data: dict):
-    """Транслирует сообщение во все активные веб-оверлеи."""
+    """Транслирует сообщение во все активные веб-оверлеи и боты."""
     await ws_manager.broadcast(json.dumps(data, ensure_ascii=False))

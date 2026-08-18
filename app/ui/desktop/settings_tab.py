@@ -1,130 +1,14 @@
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
-import webbrowser
-import re
-import sys
 import asyncio
-from PIL import Image
+import secrets
+import webbrowser
 
 from app.auth import twitch_auth, youtube_auth, vk_auth, goodgame_auth, kick_auth
 from app.auth.token_store import is_token_valid
 from app.utils import db, theme_manager, profile_manager
-from app.utils.config import save_config
-from app.utils.paths import get_asset_path
 from app.utils.logger import logger
-
-
-class InstructionsWindow(tk.Toplevel):
-    def __init__(self, parent, *args, **kwargs):
-        super().__init__(parent, *args, **kwargs)
-        self.title("❓ Инструкция: Настройка платформ и OAuth2")
-        self.geometry("700x600")
-        self.transient(parent)
-
-        self.colors = theme_manager.get_theme_colors()
-        self.configure(bg=self.colors["bg"])
-
-        self._set_window_icon()
-        self._build_ui()
-
-    def _set_window_icon(self):
-        icon_path = get_asset_path("icon.ico")
-        if icon_path.exists():
-            try:
-                if sys.platform == "win32":
-                    self.iconbitmap(str(icon_path))
-                else:
-                    from PIL import ImageTk
-                    img = Image.open(icon_path)
-                    photo = ImageTk.PhotoImage(img)
-                    self.iconphoto(True, photo)
-                    self._icon_ref = photo
-            except Exception as e:
-                logger.debug(f"Ошибка установки иконки окна инструкций: {e}")
-
-    def _build_ui(self):
-        header_frame = ttk.Frame(self, padding=15)
-        header_frame.pack(fill=tk.X)
-
-        ttk.Label(
-            header_frame,
-            text="📖 Как получить ID и секреты платформ",
-            font=("Segoe UI", 12, "bold")
-        ).pack(anchor="w")
-
-        text_frame = ttk.Frame(self, padding=(15, 0, 15, 10))
-        text_frame.pack(fill=tk.BOTH, expand=True)
-
-        self.text_widget = tk.Text(
-            text_frame,
-            wrap="word",
-            font=("Segoe UI", 9, "normal"),
-            background=self.colors["field_bg"],
-            foreground=self.colors["fg"],
-            selectbackground=self.colors["select_bg"],
-            selectforeground=self.colors["fg"],
-            relief=tk.FLAT,
-            padx=12,
-            pady=12,
-            borderwidth=1
-        )
-        scrollbar = ttk.Scrollbar(text_frame, command=self.text_widget.yview)
-        self.text_widget.configure(yscrollcommand=scrollbar.set)
-
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-        self.text_widget.pack(fill=tk.BOTH, expand=True)
-
-        self.text_widget.tag_configure(
-            "hyperlink",
-            foreground=self.colors.get("text_blue", "#89b4fa"),
-            underline=True
-        )
-
-        content = self._load_instructions()
-        self._insert_content_with_links(content)
-
-        btn_frame = ttk.Frame(self, padding=10)
-        btn_frame.pack(fill=tk.X, side=tk.BOTTOM)
-        ttk.Button(btn_frame, text="Закрыть", command=self.destroy, width=12).pack(side=tk.RIGHT, padx=5)
-
-    def _load_instructions(self) -> str:
-        try:
-            path = get_asset_path("instructions.txt")
-            if path.exists():
-                with open(path, "r", encoding="utf-8") as f:
-                    return f.read()
-        except Exception as e:
-            logger.debug(f"Не удалось загрузить инструкции: {e!r}")
-
-        return "Ошибка: Файл инструкций 'assets/instructions.txt' не найден."
-
-    def _insert_content_with_links(self, content: str):
-        self.text_widget.config(state=tk.NORMAL)
-        self.text_widget.delete("1.0", tk.END)
-
-        url_pattern = re.compile(r'(https?://[^\s\)\>\]]+)')
-
-        last_idx = 0
-        for match in url_pattern.finditer(content):
-            start, end = match.span()
-            url = match.group(1)
-
-            if start > last_idx:
-                self.text_widget.insert(tk.END, content[last_idx:start])
-
-            tag_name = f"link_{start}"
-            self.text_widget.insert(tk.END, url, ("hyperlink", tag_name))
-
-            self.text_widget.tag_bind(tag_name, "<Button-1>", lambda e, u=url: webbrowser.open(u))
-            self.text_widget.tag_bind(tag_name, "<Enter>", lambda e: self.text_widget.config(cursor="hand2"))
-            self.text_widget.tag_bind(tag_name, "<Leave>", lambda e: self.text_widget.config(cursor=""))
-
-            last_idx = end
-
-        if last_idx < len(content):
-            self.text_widget.insert(tk.END, content[last_idx:])
-
-        self.text_widget.config(state=tk.DISABLED)
+from app.ui.desktop.settings.instructions_dialog import InstructionsWindow
 
 
 class SettingsTab(ttk.Frame):
@@ -136,6 +20,9 @@ class SettingsTab(ttk.Frame):
         self.sub_canvases = []
         self.platform_entries = {}
         self.auth_vars = {}
+        self.is_tokens_visible = False
+        self.is_ds_visible = False
+        self.is_tg_visible = False
         self._build_ui()
         self.update_auth_statuses()
 
@@ -184,6 +71,13 @@ class SettingsTab(ttk.Frame):
                         selectbackground=colors["select_bg"]
                     )
 
+        if hasattr(self, "announcement_template_text") and self.announcement_template_text.winfo_exists():
+            self.announcement_template_text.configure(
+                background=colors["field_bg"],
+                foreground=colors["fg"],
+                selectbackground=colors["select_bg"]
+            )
+
     def _build_ui(self):
         bottom_bar = ttk.Frame(self, padding=(0, 10, 0, 0))
         bottom_bar.pack(side="bottom", fill="x")
@@ -203,39 +97,64 @@ class SettingsTab(ttk.Frame):
         self.sub_platforms, self.canvas_platforms = self._create_scrollable_subtab(self.sub_notebook, " 🌐 Платформы ")
         self._build_platforms_settings(self.sub_platforms)
 
+        self.sub_hooks, self.canvas_hooks = self._create_scrollable_subtab(self.sub_notebook, " 📣 Вебхуки / Анонсы ")
+        self._build_webhooks_settings(self.sub_hooks)
+
         self.sub_tts, self.canvas_tts = self._create_scrollable_subtab(self.sub_notebook, " 🔊 Озвучка (TTS) ")
         self._build_tts_settings(self.sub_tts)
 
         self.sub_chat, self.canvas_chat = self._create_scrollable_subtab(self.sub_notebook, " 💬 Чат ")
         self._build_chat_settings(self.sub_chat)
 
-        self.sub_integrations, self.canvas_integrations = self._create_scrollable_subtab(self.sub_notebook,
-                                                                                         " 🔌 Интеграции ")
-        self._build_integrations_settings(self.sub_integrations)
+    def _on_toggle_capture_protection(self):
+        enabled = self.hide_from_capture_var.get()
+        db.set_setting("hide_from_capture", enabled)
+        from app.utils.capture_protection import apply_capture_protection_to_app
+        apply_capture_protection_to_app(self.app_core.gui.root, enabled)
 
     def _build_main_settings(self, parent):
         app_frame = ttk.LabelFrame(parent, text=" Параметры приложения ", padding=15)
         app_frame.pack(fill="x", pady=5)
 
-        self.hide_to_tray_var = tk.BooleanVar(value=db.get_setting("hide_to_tray", True))
+        self.hide_to_tray_var = tk.BooleanVar(master=self, value=db.get_setting("hide_to_tray", True))
         self.cb_tray = ttk.Checkbutton(
             app_frame,
             text="Сворачивать в трей при закрытии приложения (крестик)",
             variable=self.hide_to_tray_var
         )
-        self.cb_tray.pack(anchor="w", pady=5)
+        self.cb_tray.pack(anchor="w", pady=3)
+
+        # Чекбокс защиты от захвата экрана
+        self.hide_from_capture_var = tk.BooleanVar(
+            master=self,
+            value=db.get_setting("hide_from_capture", False)
+        )
+        self.cb_capture = ttk.Checkbutton(
+            app_frame,
+            text="🛡️ Скрывать окна StreamTail от захвата экрана (OBS, Discord, стрим)",
+            variable=self.hide_from_capture_var,
+            command=self._on_toggle_capture_protection
+        )
+        self.cb_capture.pack(anchor="w", pady=3)
+
+        ttk.Label(
+            app_frame,
+            text="   └ Окна программы будут видны вам, но скрыты на стриме и видеозаписи (Windows 10/11).",
+            font=("Segoe UI", 8, "italic"),
+            foreground="#6c7086"
+        ).pack(anchor="w", pady=(0, 6))
 
         check_frame = ttk.Frame(app_frame)
         check_frame.pack(fill="x", pady=5)
         ttk.Label(check_frame, text="Интервал проверки статуса (сек):").pack(side="left")
-        self.interval_var = tk.StringVar(value=str(self.app_core.config["app"].get("check_interval", 15)))
+        self.interval_var = tk.StringVar(master=self, value=str(self.app_core.config["app"].get("check_interval", 15)))
         self.entry_interval = ttk.Entry(check_frame, textvariable=self.interval_var, width=10)
         self.entry_interval.pack(side="left", padx=10)
 
         proxy_frame = ttk.Frame(app_frame)
         proxy_frame.pack(fill="x", pady=5)
         ttk.Label(proxy_frame, text="Глобальный прокси-сервер (http/socks5):").pack(side="left")
-        self.proxy_var = tk.StringVar(value=str(self.app_core.config["app"].get("proxy_url", "")))
+        self.proxy_var = tk.StringVar(master=self, value=str(self.app_core.config["app"].get("proxy_url", "")))
         self.entry_proxy = ttk.Entry(proxy_frame, textvariable=self.proxy_var, width=35)
         self.entry_proxy.pack(side="left", padx=10)
 
@@ -243,7 +162,7 @@ class SettingsTab(ttk.Frame):
         theme_frame.pack(fill="x", pady=5)
         ttk.Label(theme_frame, text="Тема оформления интерфейса:").pack(side="left")
 
-        self.theme_var = tk.StringVar(value=theme_manager.get_current_theme_name())
+        self.theme_var = tk.StringVar(master=self, value=theme_manager.get_current_theme_name())
         self.combo_theme = ttk.Combobox(
             theme_frame,
             textvariable=self.theme_var,
@@ -325,14 +244,13 @@ class SettingsTab(ttk.Frame):
             self.auth_vars[pid] = {}
 
             if data["oauth"]:
-                cid_var = tk.StringVar(value=str(p_cfg.get("client_id", "")))
-                csec_var = tk.StringVar(value=str(p_cfg.get("client_secret", "")))
+                cid_var = tk.StringVar(master=self, value=str(p_cfg.get("client_id", "")))
+                csec_var = tk.StringVar(master=self, value=str(p_cfg.get("client_secret", "")))
                 self.auth_vars[pid]["client_id"] = cid_var
                 self.auth_vars[pid]["client_secret"] = csec_var
 
                 ttk.Label(inputs_frame, text="Client ID:").grid(row=row, column=0, sticky="w", pady=2)
-                ttk.Entry(inputs_frame, textvariable=cid_var, width=40).grid(row=row, column=1, sticky="ew", padx=5,
-                                                                             pady=2)
+                ttk.Entry(inputs_frame, textvariable=cid_var, width=40).grid(row=row, column=1, sticky="ew", padx=5, pady=2)
                 row += 1
 
                 ttk.Label(inputs_frame, text="Client Secret:").grid(row=row, column=0, sticky="w", pady=2)
@@ -341,8 +259,7 @@ class SettingsTab(ttk.Frame):
                 row += 1
 
             if data.get("cookie"):
-                ttk.Label(inputs_frame, text="Токен / Cookies (браузер / LocalStorage):").grid(row=row, column=0,
-                                                                                               sticky="nw", pady=2)
+                ttk.Label(inputs_frame, text="Токен / Cookies:").grid(row=row, column=0, sticky="nw", pady=2)
                 text_val = str(p_cfg.get("token", ""))
                 text_widget = tk.Text(
                     inputs_frame,
@@ -374,7 +291,7 @@ class SettingsTab(ttk.Frame):
         all_profiles = list(profile_manager.get_all_profiles().keys())
         active_prof = profile_manager.get_active_profile_name()
 
-        self.combo_profiles_var = tk.StringVar(value=active_prof)
+        self.combo_profiles_var = tk.StringVar(master=self, value=active_prof)
         self.combo_profiles = ttk.Combobox(
             top_row,
             textvariable=self.combo_profiles_var,
@@ -397,6 +314,85 @@ class SettingsTab(ttk.Frame):
         self.combo_profiles_var.set(active_prof)
         self.app_core.gui.update_window_title()
 
+    def _load_form_from_config(self, config: dict):
+        """Полная синхронизация полей ввода интерфейса при смене профиля конфигурации."""
+        app_cfg = config.get("app", {})
+        self.interval_var.set(str(app_cfg.get("check_interval", 15)))
+        self.proxy_var.set(str(app_cfg.get("proxy_url", "")))
+        self.hide_to_tray_var.set(db.get_setting("hide_to_tray", True))
+
+        theme_name = db.get_setting("theme_name", theme_manager.get_current_theme_name())
+        self.theme_var.set(theme_name)
+
+        if hasattr(self, "overlay_token_var"):
+            self.overlay_token_var.set(str(app_cfg.get("overlay_token", "")))
+        if hasattr(self, "remote_overlay_url_var"):
+            default_remote = "https://pub.cmdev.pw/StreamTail/overlay.html"
+            self.remote_overlay_url_var.set(str(app_cfg.get("remote_overlay_url") or default_remote))
+        self._update_overlay_links()
+
+        hooks_cfg = config.get("announcements", {})
+        if hasattr(self, "ds_webhook_var"):
+            self.ds_webhook_var.set(hooks_cfg.get("discord_webhook_url", ""))
+            self.tg_token_var.set(hooks_cfg.get("telegram_bot_token", ""))
+            self.tg_chat_var.set(hooks_cfg.get("telegram_chat_id", ""))
+            if hasattr(self, "announcement_template_text") and self.announcement_template_text.winfo_exists():
+                self.announcement_template_text.delete("1.0", tk.END)
+                default_tmpl = (
+                    "🔴 НАЧИНАЕМ СТРИМ: {title}\n"
+                    "🎮 Категория: {game}\n\n"
+                    "Присоединяйтесь к эфиру, трансляция идет на площадках:\n"
+                    "{twitch_start}🟣 [Twitch]({twitch_link})\n{twitch_end}"
+                    "{youtube_start}🔴 [YouTube]({youtube_link})\n{youtube_end}"
+                    "{kick_start}🟢 [Kick]({kick_link})\n{kick_end}"
+                    "{livevk_start}🔵 [VK Видео Live]({livevk_link})\n{livevk_end}"
+                    "{goodgame_start}🟠 [GoodGame]({goodgame_link})\n{goodgame_end}"
+                    "{rutube_start}⚪ [RUTUBE]({rutube_link})\n{rutube_end}\n"
+                    "#stream #стрим #live"
+                )
+                self.announcement_template_text.insert("1.0", hooks_cfg.get("template") or default_tmpl)
+
+        platforms_cfg = config.get("platforms", {})
+        for p_name, vars_dict in self.platform_entries.items():
+            p_cfg = platforms_cfg.get(p_name, {})
+            vars_dict["enabled"].set(p_cfg.get("enabled", True))
+            for k, v in vars_dict.items():
+                if k != "enabled":
+                    v.set(str(p_cfg.get(k, "")))
+
+        for pid, vars_dict in self.auth_vars.items():
+            p_cfg = platforms_cfg.get(pid, {})
+            for k, widget_or_var in vars_dict.items():
+                val = str(p_cfg.get(k, ""))
+                if isinstance(widget_or_var, tk.Text) and widget_or_var.winfo_exists():
+                    widget_or_var.delete("1.0", tk.END)
+                    widget_or_var.insert("1.0", val)
+                elif isinstance(widget_or_var, tk.StringVar):
+                    widget_or_var.set(val)
+
+        tts_cfg = config.get("tts", {})
+        if hasattr(self, "tts_enabled_var"):
+            self.tts_enabled_var.set(tts_cfg.get("enabled", False))
+            self.tts_device_var.set(tts_cfg.get("audio_device", "По умолчанию"))
+            self.tts_rate_var.set(tts_cfg.get("rate", "+0%"))
+            self.tts_vol_var.set(tts_cfg.get("volume", "+0%"))
+            self.tts_read_author_var.set(tts_cfg.get("read_author", True))
+            self.tts_template_var.set(tts_cfg.get("template", "{author} пишет: {text}"))
+            self.tts_max_len_var.set(str(tts_cfg.get("max_length", 150)))
+            self.tts_max_q_var.set(str(tts_cfg.get("max_queue", 10)))
+            self.tts_skip_bots_var.set(tts_cfg.get("skip_bots", True))
+            self.tts_skip_commands_var.set(tts_cfg.get("skip_commands", True))
+            self.tts_skip_dups_var.set(tts_cfg.get("skip_duplicates", True))
+            self.tts_dup_cd_var.set(str(tts_cfg.get("duplicate_cooldown", 15)))
+            self.tts_blacklist_var.set(tts_cfg.get("blacklisted_users", "Nightbot, StreamElements, Moobot"))
+            self.tts_regex_var.set(tts_cfg.get("regex_filter", ""))
+
+            p_tts = tts_cfg.get("platforms", {})
+            for p_name, var in getattr(self, "tts_plat_vars", {}).items():
+                var.set(p_tts.get(p_name, True))
+
+        self.update_auth_statuses()
+
     def on_switch_profile(self):
         selected = self.combo_profiles_var.get().strip()
         if not selected or selected == profile_manager.get_active_profile_name():
@@ -416,19 +412,15 @@ class SettingsTab(ttk.Frame):
 
     def on_clone_profile(self):
         active = profile_manager.get_active_profile_name()
-        new_name = simpledialog.askstring("Клонирование профиля", f"Введите название клона для '{active}':",
-                                          initialvalue=f"{active} (Копия)")
+        new_name = simpledialog.askstring("Клонирование профиля", f"Введите название клона для '{active}':", initialvalue=f"{active} (Копия)")
         if new_name and new_name.strip():
             success = profile_manager.clone_profile(active, new_name.strip())
             if success:
-                if messagebox.askyesno("Клонирование",
-                                       f"Профиль '{new_name.strip()}' создан. Переключиться на него сейчас?"):
+                if messagebox.askyesno("Клонирование", f"Профиль '{new_name.strip()}' создан. Переключиться на него?"):
                     self.combo_profiles_var.set(new_name.strip())
                     self.on_switch_profile()
                 else:
                     self._refresh_profiles_combo()
-            else:
-                messagebox.showerror("Ошибка", "Не удалось клонировать профиль (возможно, имя уже существует).")
 
     def on_create_profile(self):
         new_name = simpledialog.askstring("Новый профиль", "Введите название нового профиля:")
@@ -440,8 +432,6 @@ class SettingsTab(ttk.Frame):
                     self.on_switch_profile()
                 else:
                     self._refresh_profiles_combo()
-            else:
-                messagebox.showerror("Ошибка", "Не удалось создать профиль.")
 
     def on_rename_profile(self):
         active = profile_manager.get_active_profile_name()
@@ -451,8 +441,6 @@ class SettingsTab(ttk.Frame):
             if success:
                 self._refresh_profiles_combo()
                 messagebox.showinfo("Переименование", f"Профиль переименован в '{new_name.strip()}'.")
-            else:
-                messagebox.showerror("Ошибка", "Не удалось переименовать профиль.")
 
     def on_delete_profile(self):
         active = profile_manager.get_active_profile_name()
@@ -473,55 +461,6 @@ class SettingsTab(ttk.Frame):
             self._load_form_from_config(new_config)
             self._refresh_profiles_combo()
             self.app_core.event_bus.emit("plugins.loaded", {})
-            messagebox.showinfo("Удаление", f"Профиль удален. Активный профиль: '{new_active}'.")
-
-    def _load_form_from_config(self, cfg: dict):
-        platforms_config = cfg.get("platforms", {})
-
-        for pid, vars_dict in self.auth_vars.items():
-            p_cfg = platforms_config.get(pid, {})
-            if "client_id" in vars_dict:
-                vars_dict["client_id"].set(str(p_cfg.get("client_id", "")))
-            if "client_secret" in vars_dict:
-                vars_dict["client_secret"].set(str(p_cfg.get("client_secret", "")))
-            if "token" in vars_dict and isinstance(vars_dict["token"], tk.Text):
-                vars_dict["token"].delete("1.0", tk.END)
-                vars_dict["token"].insert("1.0", str(p_cfg.get("token", "")))
-
-        for plat_name, vars_dict in self.platform_entries.items():
-            plat_cfg = platforms_config.get(plat_name, {})
-            vars_dict["enabled"].set(plat_cfg.get("enabled", True))
-            for key, var in vars_dict.items():
-                if key != "enabled" and isinstance(var, tk.StringVar):
-                    var.set(str(plat_cfg.get(key, "")))
-
-        tts_cfg = cfg.get("tts", {})
-        if hasattr(self, "tts_enabled_var"):
-            self.tts_enabled_var.set(tts_cfg.get("enabled", False))
-            self.tts_voice_var.set(tts_cfg.get("voice", "ru-RU-DmitryNeural"))
-            self.tts_rate_var.set(tts_cfg.get("rate", "+0%"))
-            self.tts_vol_var.set(tts_cfg.get("volume", "+0%"))
-
-            saved_dev = tts_cfg.get("audio_device", "По умолчанию")
-            self.tts_device_var.set(saved_dev)
-
-            self.tts_read_author_var.set(tts_cfg.get("read_author", True))
-            self.tts_template_var.set(tts_cfg.get("template", "{author} пишет: {text}"))
-            self.tts_max_len_var.set(str(tts_cfg.get("max_length", 150)))
-            self.tts_max_q_var.set(str(tts_cfg.get("max_queue", 10)))
-
-            self.tts_skip_bots_var.set(tts_cfg.get("skip_bots", True))
-            self.tts_skip_commands_var.set(tts_cfg.get("skip_commands", True))
-            self.tts_skip_dups_var.set(tts_cfg.get("skip_duplicates", True))
-            self.tts_dup_cd_var.set(str(tts_cfg.get("duplicate_cooldown", 15)))
-            self.tts_blacklist_var.set(tts_cfg.get("blacklisted_users", "Nightbot, StreamElements, Moobot"))
-            self.tts_regex_var.set(tts_cfg.get("regex_filter", ""))
-
-            plat_cfg = tts_cfg.get("platforms", {})
-            for p_name, var in getattr(self, "tts_plat_vars", {}).items():
-                var.set(plat_cfg.get(p_name, True))
-
-        self.update_auth_statuses()
 
     def _build_platforms_settings(self, parent):
         self._build_profile_management_ui(parent)
@@ -549,7 +488,7 @@ class SettingsTab(ttk.Frame):
             lbl_txt = ttk.Label(header_row, text=plat_name.upper(), font=("Segoe UI", 11, "bold"))
             lbl_txt.pack(side="left")
 
-            enabled_var = tk.BooleanVar(value=plat_cfg.get("enabled", True))
+            enabled_var = tk.BooleanVar(master=self, value=plat_cfg.get("enabled", True))
             ttk.Checkbutton(p_frame, text="Платформа включена", variable=enabled_var).grid(
                 row=1, column=0, columnspan=2, sticky="w", pady=(0, 5)
             )
@@ -570,11 +509,13 @@ class SettingsTab(ttk.Frame):
                 fields.append(("channel_id", "ID Канала или Ссылка на канал/стрим:"))
                 fields.append(("broadcast_id", "ID или Ссылка трансляции (опционально):"))
 
+            fields.append(("proxy_url", "Индивидуальный прокси (SOCKS5/HTTP):"))
+
             row = 2
             for key, label_text in fields:
                 ttk.Label(p_frame, text=label_text).grid(row=row, column=0, sticky="w", pady=2)
 
-                var = tk.StringVar(value=str(plat_cfg.get(key, "")))
+                var = tk.StringVar(master=self, value=str(plat_cfg.get(key, "")))
                 entry = ttk.Entry(p_frame, textvariable=var, width=45)
                 entry.grid(row=row, column=1, sticky="ew", padx=5, pady=2)
                 self.platform_entries[plat_name][key] = var
@@ -582,13 +523,190 @@ class SettingsTab(ttk.Frame):
                 p_frame.columnconfigure(1, weight=1)
                 row += 1
 
+    def _toggle_ds_visibility(self):
+        """Переключает скрытие/показ Discord Webhook URL."""
+        self.is_ds_visible = not self.is_ds_visible
+        show_char = "" if self.is_ds_visible else "•"
+        if hasattr(self, "btn_toggle_ds") and self.btn_toggle_ds.winfo_exists():
+            self.btn_toggle_ds.config(text="🙈 Скрыть" if self.is_ds_visible else "👁️ Показать")
+        if hasattr(self, "entry_ds_webhook") and self.entry_ds_webhook.winfo_exists():
+            self.entry_ds_webhook.config(show=show_char)
+
+    def _toggle_tg_visibility(self):
+        """Переключает скрытие/показ Telegram Bot Token."""
+        self.is_tg_visible = not self.is_tg_visible
+        show_char = "" if self.is_tg_visible else "•"
+        if hasattr(self, "btn_toggle_tg") and self.btn_toggle_tg.winfo_exists():
+            self.btn_toggle_tg.config(text="🙈 Скрыть" if self.is_tg_visible else "👁️ Показать")
+        if hasattr(self, "entry_tg_token") and self.entry_tg_token.winfo_exists():
+            self.entry_tg_token.config(show=show_char)
+
+    def _build_webhooks_settings(self, parent):
+        hooks_cfg = self.app_core.config.get("announcements", {})
+        colors = theme_manager.get_theme_colors()
+
+        p_frame = ttk.LabelFrame(parent, text=" Настройки анонсов и Вебхуков ", padding=12)
+        p_frame.pack(fill="x", pady=5)
+
+        # ── Discord Webhook ──
+        ds_header = ttk.Frame(p_frame)
+        ds_header.pack(fill="x", pady=(0, 2))
+        ttk.Label(ds_header, text="Discord Webhook URL:").pack(side="left")
+        self.btn_toggle_ds = ttk.Button(
+            ds_header,
+            text="👁️ Показать",
+            command=self._toggle_ds_visibility,
+            width=11
+        )
+        self.btn_toggle_ds.pack(side="right")
+
+        self.ds_webhook_var = tk.StringVar(master=self, value=hooks_cfg.get("discord_webhook_url", ""))
+        self.entry_ds_webhook = ttk.Entry(
+            p_frame,
+            textvariable=self.ds_webhook_var,
+            width=50,
+            show="•"
+        )
+        self.entry_ds_webhook.pack(fill="x", pady=(0, 10))
+
+        # ── Telegram Bot Token ──
+        tg_header = ttk.Frame(p_frame)
+        tg_header.pack(fill="x", pady=(0, 2))
+        ttk.Label(tg_header, text="Telegram Bot Token:").pack(side="left")
+        self.btn_toggle_tg = ttk.Button(
+            tg_header,
+            text="👁️ Показать",
+            command=self._toggle_tg_visibility,
+            width=11
+        )
+        self.btn_toggle_tg.pack(side="right")
+
+        self.tg_token_var = tk.StringVar(master=self, value=hooks_cfg.get("telegram_bot_token", ""))
+        self.entry_tg_token = ttk.Entry(
+            p_frame,
+            textvariable=self.tg_token_var,
+            width=50,
+            show="•"
+        )
+        self.entry_tg_token.pack(fill="x", pady=(0, 10))
+
+        # ── Telegram Chat ID ──
+        ttk.Label(p_frame, text="Telegram Chat ID / Channel (@channelname или -100xxx):").pack(anchor="w", pady=(0, 2))
+        self.tg_chat_var = tk.StringVar(master=self, value=hooks_cfg.get("telegram_chat_id", ""))
+        ttk.Entry(p_frame, textvariable=self.tg_chat_var, width=50).pack(fill="x", pady=(0, 10))
+
+        # ── Блок шаблона анонса ──
+        tmpl_header = ttk.Frame(p_frame)
+        tmpl_header.pack(fill="x", pady=(5, 4))
+
+        ttk.Label(
+            tmpl_header,
+            text="Шаблон текста анонса:",
+            font=("Segoe UI", 9, "bold")
+        ).pack(side="left")
+
+        presets = {
+            "Markdown (ссылки в тексте)": (
+                "🔴 НАЧИНАЕМ СТРИМ: {title}\n"
+                "🎮 Категория: {game}\n\n"
+                "Смотрите эфир на удобной площадке:\n"
+                "{twitch_start}🟣 [Twitch]({twitch_link})\n{twitch_end}"
+                "{youtube_start}🔴 [YouTube]({youtube_link})\n{youtube_end}"
+                "{kick_start}🟢 [Kick]({kick_link})\n{kick_end}"
+                "{livevk_start}🔵 [VK Видео Live]({livevk_link})\n{livevk_end}"
+                "{goodgame_start}🟠 [GoodGame]({goodgame_link})\n{goodgame_end}"
+                "{rutube_start}⚪ [RUTUBE]({rutube_link})\n{rutube_end}\n"
+                "#stream #стрим #live"
+            ),
+            "Эмодзи-список (прямые URL)": (
+                "🔴 СТРИМ ОНЛАЙН: {title}\n"
+                "🎮 Игра: {game}\n\n"
+                "Трансляция доступна по ссылкам:\n"
+                "{twitch_start}• Twitch: {twitch_link}\n{twitch_end}"
+                "{youtube_start}• YouTube: {youtube_link}\n{youtube_end}"
+                "{kick_start}• Kick: {kick_link}\n{kick_end}"
+                "{livevk_start}• VK Live: {livevk_link}\n{livevk_end}"
+                "{goodgame_start}• GoodGame: {goodgame_link}\n{goodgame_end}"
+                "{rutube_start}• RUTUBE: {rutube_link}\n{rutube_end}\n"
+                "#stream #live"
+            ),
+            "Классический (авто-список {links})": (
+                "🔴 НАЧИНАЕМ СТРИМ: {title}\n"
+                "🎮 Категория: {game}\n\n"
+                "Присоединяйтесь к эфиру:\n"
+                "{links}\n\n"
+                "#stream #стрим #live"
+            )
+        }
+
+        preset_var = tk.StringVar(master=self, value="Выбрать готовый шаблон...")
+        preset_combo = ttk.Combobox(
+            tmpl_header,
+            textvariable=preset_var,
+            values=list(presets.keys()),
+            state="readonly",
+            width=28
+        )
+        preset_combo.pack(side="right")
+
+        def apply_preset(event=None):
+            selected = preset_var.get()
+            if selected in presets:
+                self.announcement_template_text.delete("1.0", tk.END)
+                self.announcement_template_text.insert("1.0", presets[selected])
+
+        preset_combo.bind("<<ComboboxSelected>>", apply_preset)
+
+        tags_bar = ttk.Frame(p_frame)
+        tags_bar.pack(fill="x", pady=(0, 4))
+
+        def insert_tag(tag_str):
+            self.announcement_template_text.insert(tk.INSERT, tag_str)
+            self.announcement_template_text.focus_set()
+
+        ttk.Button(tags_bar, text="+ {title}", command=lambda: insert_tag("{title}")).pack(side="left", padx=1)
+        ttk.Button(tags_bar, text="+ {game}", command=lambda: insert_tag("{game}")).pack(side="left", padx=1)
+        ttk.Button(tags_bar, text="+ {links}", command=lambda: insert_tag("{links}")).pack(side="left", padx=1)
+
+        ttk.Label(tags_bar, text="| Блоки:").pack(side="left", padx=(6, 2))
+        ttk.Button(tags_bar, text="YouTube", command=lambda: insert_tag("{youtube_start}🔴 [YouTube]({youtube_link})\n{youtube_end}")).pack(side="left", padx=1)
+        ttk.Button(tags_bar, text="Twitch", command=lambda: insert_tag("{twitch_start}🟣 [Twitch]({twitch_link})\n{twitch_end}")).pack(side="left", padx=1)
+        ttk.Button(tags_bar, text="Kick", command=lambda: insert_tag("{kick_start}🟢 [Kick]({kick_link})\n{kick_end}")).pack(side="left", padx=1)
+        ttk.Button(tags_bar, text="VK", command=lambda: insert_tag("{livevk_start}🔵 [VK Live]({livevk_link})\n{livevk_end}")).pack(side="left", padx=1)
+        ttk.Button(tags_bar, text="GoodGame", command=lambda: insert_tag("{goodgame_start}🟠 [GoodGame]({goodgame_link})\n{goodgame_end}")).pack(side="left", padx=1)
+        ttk.Button(tags_bar, text="RUTUBE", command=lambda: insert_tag("{rutube_start}⚪ [RUTUBE]({rutube_link})\n{rutube_end}")).pack(side="left", padx=1)
+
+        default_template = presets["Markdown (ссылки в тексте)"]
+        template_val = hooks_cfg.get("template") or default_template
+
+        self.announcement_template_text = tk.Text(
+            p_frame,
+            height=7,
+            wrap="word",
+            font=("Consolas", 9),
+            background=colors["field_bg"],
+            foreground=colors["fg"],
+            selectbackground=colors["select_bg"],
+            relief=tk.SOLID,
+            borderwidth=1
+        )
+        self.announcement_template_text.insert("1.0", template_val)
+        self.announcement_template_text.pack(fill="x", pady=(0, 5))
+
+        ttk.Label(
+            p_frame,
+            text="💡 Подсказка: Блоки {платформа_start}...{платформа_end} отображаются, только если платформа включена.",
+            font=("Segoe UI", 8, "italic"),
+            foreground="#6c7086"
+        ).pack(anchor="w")
+
     def _build_tts_settings(self, parent):
         tts_cfg = self.app_core.config.get("tts", {})
 
         frame = ttk.LabelFrame(parent, text=" Настройки озвучки сообщений (Microsoft Edge TTS) ", padding=15)
         frame.pack(fill="x", pady=5)
 
-        self.tts_enabled_var = tk.BooleanVar(value=tts_cfg.get("enabled", False))
+        self.tts_enabled_var = tk.BooleanVar(master=self, value=tts_cfg.get("enabled", False))
         ttk.Checkbutton(
             frame,
             text="Включить голосовую озвучку чата (TTS)",
@@ -608,7 +726,7 @@ class SettingsTab(ttk.Frame):
         if not saved_dev or saved_dev not in dev_names:
             saved_dev = "По умолчанию"
 
-        self.tts_device_var = tk.StringVar(value=saved_dev)
+        self.tts_device_var = tk.StringVar(master=self, value=saved_dev)
         self.combo_tts_device = ttk.Combobox(
             voice_frame,
             textvariable=self.tts_device_var,
@@ -643,7 +761,7 @@ class SettingsTab(ttk.Frame):
                 matched_voice = v
                 break
 
-        self.tts_voice_var = tk.StringVar(value=matched_voice)
+        self.tts_voice_var = tk.StringVar(master=self, value=matched_voice)
         self.combo_tts_voice = ttk.Combobox(
             voice_frame,
             textvariable=self.tts_voice_var,
@@ -653,7 +771,7 @@ class SettingsTab(ttk.Frame):
         self.combo_tts_voice.grid(row=1, column=1, sticky="ew", padx=(10, 2), pady=2)
 
         ttk.Label(voice_frame, text="Скорость речи:").grid(row=2, column=0, sticky="w", pady=2)
-        self.tts_rate_var = tk.StringVar(value=tts_cfg.get("rate", "+0%"))
+        self.tts_rate_var = tk.StringVar(master=self, value=tts_cfg.get("rate", "+0%"))
         combo_rate = ttk.Combobox(
             voice_frame,
             textvariable=self.tts_rate_var,
@@ -664,7 +782,7 @@ class SettingsTab(ttk.Frame):
         combo_rate.grid(row=2, column=1, sticky="w", padx=(10, 2), pady=2)
 
         ttk.Label(voice_frame, text="Громкость:").grid(row=3, column=0, sticky="w", pady=2)
-        self.tts_vol_var = tk.StringVar(value=tts_cfg.get("volume", "+0%"))
+        self.tts_vol_var = tk.StringVar(master=self, value=tts_cfg.get("volume", "+0%"))
         combo_vol = ttk.Combobox(
             voice_frame,
             textvariable=self.tts_vol_var,
@@ -679,7 +797,7 @@ class SettingsTab(ttk.Frame):
         format_frame = ttk.LabelFrame(parent, text=" Формат озвучки ", padding=15)
         format_frame.pack(fill="x", pady=10)
 
-        self.tts_read_author_var = tk.BooleanVar(value=tts_cfg.get("read_author", True))
+        self.tts_read_author_var = tk.BooleanVar(master=self, value=tts_cfg.get("read_author", True))
 
         def toggle_template_state():
             if self.tts_read_author_var.get():
@@ -698,7 +816,7 @@ class SettingsTab(ttk.Frame):
         template_row.pack(fill="x", pady=5)
 
         ttk.Label(template_row, text="Шаблон фразы:").pack(side="left")
-        self.tts_template_var = tk.StringVar(value=tts_cfg.get("template", "{author} пишет: {text}"))
+        self.tts_template_var = tk.StringVar(master=self, value=tts_cfg.get("template", "{author} пишет: {text}"))
         self.entry_tts_template = ttk.Entry(template_row, textvariable=self.tts_template_var, width=35)
         self.entry_tts_template.pack(side="left", padx=10)
         toggle_template_state()
@@ -706,21 +824,21 @@ class SettingsTab(ttk.Frame):
         filters_frame = ttk.LabelFrame(parent, text=" 🛡️ Фильтры и пропуск сообщений ", padding=15)
         filters_frame.pack(fill="x", pady=5)
 
-        self.tts_skip_bots_var = tk.BooleanVar(value=tts_cfg.get("skip_bots", True))
+        self.tts_skip_bots_var = tk.BooleanVar(master=self, value=tts_cfg.get("skip_bots", True))
         ttk.Checkbutton(
             filters_frame,
             text="Автоматически пропускать ботов (Nightbot, *bot, бейджи ботов)",
             variable=self.tts_skip_bots_var
         ).pack(anchor="w", pady=2)
 
-        self.tts_skip_commands_var = tk.BooleanVar(value=tts_cfg.get("skip_commands", True))
+        self.tts_skip_commands_var = tk.BooleanVar(master=self, value=tts_cfg.get("skip_commands", True))
         ttk.Checkbutton(
             filters_frame,
             text="Пропускать команды чата (начинаются с ! и /)",
             variable=self.tts_skip_commands_var
         ).pack(anchor="w", pady=2)
 
-        self.tts_skip_dups_var = tk.BooleanVar(value=tts_cfg.get("skip_duplicates", True))
+        self.tts_skip_dups_var = tk.BooleanVar(master=self, value=tts_cfg.get("skip_duplicates", True))
         dup_row = ttk.Frame(filters_frame)
         dup_row.pack(fill="x", pady=2)
         ttk.Checkbutton(
@@ -730,7 +848,7 @@ class SettingsTab(ttk.Frame):
         ).pack(side="left")
 
         ttk.Label(dup_row, text="Таймаут повтора (сек):").pack(side="left", padx=(15, 5))
-        self.tts_dup_cd_var = tk.StringVar(value=str(tts_cfg.get("duplicate_cooldown", 15)))
+        self.tts_dup_cd_var = tk.StringVar(master=self, value=str(tts_cfg.get("duplicate_cooldown", 15)))
         combo_dup_cd = ttk.Combobox(
             dup_row,
             textvariable=self.tts_dup_cd_var,
@@ -744,13 +862,15 @@ class SettingsTab(ttk.Frame):
         bl_row.pack(fill="x", pady=4)
         ttk.Label(bl_row, text="Черный список авторов (через запятую):").pack(side="left")
         self.tts_blacklist_var = tk.StringVar(
-            value=tts_cfg.get("blacklisted_users", "Nightbot, StreamElements, Moobot"))
+            master=self,
+            value=tts_cfg.get("blacklisted_users", "Nightbot, StreamElements, Moobot")
+        )
         ttk.Entry(bl_row, textvariable=self.tts_blacklist_var, width=35).pack(side="left", padx=10)
 
         rx_row = ttk.Frame(filters_frame)
         rx_row.pack(fill="x", pady=4)
         ttk.Label(rx_row, text="Пропускать по Regex (регулярное выражение):").pack(side="left")
-        self.tts_regex_var = tk.StringVar(value=tts_cfg.get("regex_filter", ""))
+        self.tts_regex_var = tk.StringVar(master=self, value=tts_cfg.get("regex_filter", ""))
         ttk.Entry(rx_row, textvariable=self.tts_regex_var, width=35).pack(side="left", padx=10)
 
         limits_frame = ttk.LabelFrame(parent, text=" Ограничения и защита от спама ", padding=15)
@@ -760,7 +880,7 @@ class SettingsTab(ttk.Frame):
         lim_row.pack(fill="x", pady=2)
 
         ttk.Label(lim_row, text="Макс. длина сообщения (символов):").grid(row=0, column=0, sticky="w", pady=2)
-        self.tts_max_len_var = tk.StringVar(value=str(tts_cfg.get("max_length", 150)))
+        self.tts_max_len_var = tk.StringVar(master=self, value=str(tts_cfg.get("max_length", 150)))
         combo_maxlen = ttk.Combobox(
             lim_row,
             textvariable=self.tts_max_len_var,
@@ -770,7 +890,7 @@ class SettingsTab(ttk.Frame):
         combo_maxlen.grid(row=0, column=1, sticky="w", padx=10, pady=2)
 
         ttk.Label(lim_row, text="Лимит очереди сообщений:").grid(row=1, column=0, sticky="w", pady=2)
-        self.tts_max_q_var = tk.StringVar(value=str(tts_cfg.get("max_queue", 10)))
+        self.tts_max_q_var = tk.StringVar(master=self, value=str(tts_cfg.get("max_queue", 10)))
         combo_maxq = ttk.Combobox(
             lim_row,
             textvariable=self.tts_max_q_var,
@@ -793,7 +913,7 @@ class SettingsTab(ttk.Frame):
             ("goodgame", "GoodGame"),
             ("rutube", "RUTUBE")
         ]:
-            var = tk.BooleanVar(value=plat_cfg.get(p_name, True))
+            var = tk.BooleanVar(master=self, value=plat_cfg.get(p_name, True))
             self.tts_plat_vars[p_name] = var
             ttk.Checkbutton(filter_frame, text=p_label, variable=var).pack(anchor="w", pady=2)
 
@@ -827,6 +947,7 @@ class SettingsTab(ttk.Frame):
             "skip_duplicates": self.tts_skip_dups_var.get(),
             "duplicate_cooldown": dup_cd,
             "blacklisted_users": self.tts_blacklist_var.get().strip(),
+            "ignored_users": self.app_core.config.get("tts", {}).get("ignored_users", []),
             "regex_filter": self.tts_regex_var.get().strip()
         }
         asyncio.create_task(self.app_core.tts_service.speak_test(custom_settings=test_cfg))
@@ -835,46 +956,204 @@ class SettingsTab(ttk.Frame):
         self.app_core.tts_service.clear_queue()
         messagebox.showinfo("Озвучка", "Очередь озвучки очищена и воспроизведение остановлено.")
 
+    def _get_clean_remote_url(self) -> str:
+        """Возвращает нормализованный адрес удаленного оверлея."""
+        raw = self.remote_overlay_url_var.get().strip() if hasattr(self, "remote_overlay_url_var") else ""
+        if not raw:
+            raw = "https://pub.cmdev.pw/StreamTail/overlay.html"
+        if not raw.startswith("http://") and not raw.startswith("https://"):
+            raw = "https://" + raw
+        return raw
+
+    def _update_overlay_links(self, *args):
+        """Динамически пересчитывает и обновляет готовые ссылки для OBS."""
+        if not hasattr(self, "local_link_var") or not hasattr(self, "remote_link_var"):
+            return
+
+        token = self.overlay_token_var.get().strip() if hasattr(self, "overlay_token_var") else ""
+        remote_base = self._get_clean_remote_url()
+
+        # 1. Локальная ссылка (встроенный FastAPI сервер)
+        if token:
+            local_url = f"http://127.0.0.1:8000/chat?token={token}"
+        else:
+            local_url = "http://127.0.0.1:8000/chat"
+
+        # 2. Удаленная ссылка (облачный статический HTML хост)
+        sep = "&" if "?" in remote_base else "?"
+        ws_url = "ws://127.0.0.1:8000/api/chat/ws"
+        if token:
+            remote_url = f"{remote_base}{sep}ws={ws_url}&token={token}"
+        else:
+            remote_url = f"{remote_base}{sep}ws={ws_url}"
+
+        self.local_link_var.set(local_url)
+        self.remote_link_var.set(remote_url)
+
+    def _generate_overlay_token(self):
+        """Генерирует длинный криптографически стойкий 64-символьный токен."""
+        new_token = secrets.token_hex(32)  # 64 hex-символа
+        self.overlay_token_var.set(new_token)
+        self._update_overlay_links()
+
+    def _toggle_token_visibility(self):
+        """Переключает видимость токена и ссылок (маскирование)."""
+        self.is_tokens_visible = not self.is_tokens_visible
+        show_char = "" if self.is_tokens_visible else "•"
+        if hasattr(self, "btn_toggle_token") and self.btn_toggle_token.winfo_exists():
+            self.btn_toggle_token.config(text="🙈 Скрыть" if self.is_tokens_visible else "👁️ Показать")
+        if hasattr(self, "entry_overlay_token") and self.entry_overlay_token.winfo_exists():
+            self.entry_overlay_token.config(show=show_char)
+        if hasattr(self, "entry_local_link") and self.entry_local_link.winfo_exists():
+            self.entry_local_link.config(show=show_char)
+        if hasattr(self, "entry_remote_link") and self.entry_remote_link.winfo_exists():
+            self.entry_remote_link.config(show=show_char)
+
+    def _copy_to_clipboard(self, text: str, label_name: str = "Ссылка"):
+        if not text:
+            return
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        messagebox.showinfo("Буфер обмена", f"{label_name} скопирована в буфер обмена!")
+
     def _build_chat_settings(self, parent):
-        frame = ttk.LabelFrame(parent, text=" Настройки Мультичата ", padding=15)
+        app_cfg = self.app_core.config.get("app", {})
+        default_remote = "https://pub.cmdev.pw/StreamTail/overlay.html"
+
+        # ── Блок готовых ссылок оверлея для OBS ──
+        overlay_frame = ttk.LabelFrame(parent, text=" 🎨 Веб-оверлей чата для OBS Studio ", padding=15)
+        overlay_frame.pack(fill="x", pady=5)
+
+        ttk.Label(
+            overlay_frame,
+            text="Настройки подключения прозрачного оверлея чата в Источник 'Браузер' (Browser Source):",
+            font=("Segoe UI", 9, "bold")
+        ).pack(anchor="w", pady=(0, 8))
+
+        # Строка настройки токена безопасности
+        token_row = ttk.Frame(overlay_frame)
+        token_row.pack(fill="x", pady=4)
+
+        ttk.Label(token_row, text="Секретный токен (Overlay Token):").pack(side="left")
+        self.overlay_token_var = tk.StringVar(master=self, value=str(app_cfg.get("overlay_token", "")))
+        self.entry_overlay_token = ttk.Entry(
+            token_row,
+            textvariable=self.overlay_token_var,
+            width=28,
+            show="•"
+        )
+        self.entry_overlay_token.pack(side="left", padx=(10, 5))
+
+        btn_gen_tok = ttk.Button(token_row, text="🎲 Сгенерировать", command=self._generate_overlay_token)
+        btn_gen_tok.pack(side="left", padx=2)
+
+        self.btn_toggle_token = ttk.Button(
+            token_row,
+            text="👁️ Показать",
+            command=self._toggle_token_visibility,
+            width=11
+        )
+        self.btn_toggle_token.pack(side="left", padx=2)
+
+        # Строка настройки удаленного URL
+        remote_row = ttk.Frame(overlay_frame)
+        remote_row.pack(fill="x", pady=4)
+
+        ttk.Label(remote_row, text="Удаленный хост (Remote URL):").pack(side="left")
+        saved_remote = app_cfg.get("remote_overlay_url") or default_remote
+        self.remote_overlay_url_var = tk.StringVar(master=self, value=str(saved_remote))
+        self.entry_remote_url = ttk.Entry(remote_row, textvariable=self.remote_overlay_url_var, width=42)
+        self.entry_remote_url.pack(side="left", padx=(18, 5))
+
+        btn_reset_remote = ttk.Button(
+            remote_row,
+            text="🔄 Сброс",
+            command=lambda: self.remote_overlay_url_var.set(default_remote)
+        )
+        btn_reset_remote.pack(side="left")
+
+        # Подфрейм готовых ссылок для копирования
+        links_box = ttk.LabelFrame(overlay_frame, text=" Готовые ссылки для Источника 'Браузер' в OBS ", padding=12)
+        links_box.pack(fill="x", pady=(10, 5))
+
+        # 1. Локальный домен
+        loc_row = ttk.Frame(links_box)
+        loc_row.pack(fill="x", pady=4)
+
+        ttk.Label(loc_row, text="🌐 Локальный домен (127.0.0.1):", width=34, anchor="w").pack(side="left")
+        self.local_link_var = tk.StringVar(master=self)
+        self.entry_local_link = ttk.Entry(
+            loc_row,
+            textvariable=self.local_link_var,
+            state="readonly",
+            width=38,
+            show="•"
+        )
+        self.entry_local_link.pack(side="left", fill="x", expand=True, padx=6)
+
+        ttk.Button(
+            loc_row,
+            text="📋 Копировать",
+            command=lambda: self._copy_to_clipboard(self.local_link_var.get(), "Локальная ссылка оверлея")
+        ).pack(side="left", padx=2)
+
+        ttk.Button(
+            loc_row,
+            text="🔗 Открыть",
+            command=lambda: webbrowser.open(self.local_link_var.get())
+        ).pack(side="left", padx=2)
+
+        # 2. Удаленный URL
+        rem_row = ttk.Frame(links_box)
+        rem_row.pack(fill="x", pady=4)
+
+        ttk.Label(rem_row, text="☁️ Удаленный хост (Облако / Веб):", width=34, anchor="w").pack(side="left")
+        self.remote_link_var = tk.StringVar(master=self)
+        self.entry_remote_link = ttk.Entry(
+            rem_row,
+            textvariable=self.remote_link_var,
+            state="readonly",
+            width=38,
+            show="•"
+        )
+        self.entry_remote_link.pack(side="left", fill="x", expand=True, padx=6)
+
+        ttk.Button(
+            rem_row,
+            text="📋 Копировать",
+            command=lambda: self._copy_to_clipboard(self.remote_link_var.get(), "Удаленная ссылка оверлея")
+        ).pack(side="left", padx=2)
+
+        ttk.Button(
+            rem_row,
+            text="🔗 Открыть",
+            command=lambda: webbrowser.open(self.remote_link_var.get())
+        ).pack(side="left", padx=2)
+
+        # Слушатели для динамического обновления ссылок
+        self.overlay_token_var.trace_add("write", self._update_overlay_links)
+        self.remote_overlay_url_var.trace_add("write", self._update_overlay_links)
+        self._update_overlay_links()
+
+        # ── Информационный блок о возможностях чата ──
+        frame = ttk.LabelFrame(parent, text=" Возможности Мультичата ", padding=15)
         frame.pack(fill="x", pady=5)
 
         ttk.Label(
             frame,
-            text="💬 В данном разделе будут доступны расширенные параметры мультичата:",
+            text="💬 В мультичате StreamTail активны следующие функции:",
             font=("Segoe UI", 10, "bold")
         ).pack(anchor="w", pady=(0, 10))
 
         options = [
-            "• Настройка шрифта и размера текста сообщений",
-            "• Прозрачность плавающего веб-оверлея OBS",
-            "• Автоматическая фильтрация нецензурных слов",
-            "• Звуковые уведомления о новых сообщениях в чате",
-            "• Настройка собственных чат-команд (например, !ping, !socials)"
+            "• Автоматическое преобразование ссылок-редиректов в оригинальные URL",
+            "• Асинхронная предзагрузка и кэширование эмодзи (7TV, BTTV, FFZ, Twitch, Kick)",
+            "• Индивидуальное отключение и скрытие пользователей через ПКМ меню",
+            "• Поддержка прозрачных OBS веб-оверлеев через локальный WebSocket"
         ]
 
         for opt in options:
             ttk.Label(frame, text=opt, font=("Segoe UI", 9)).pack(anchor="w", pady=2)
-
-    def _build_integrations_settings(self, parent):
-        frame = ttk.LabelFrame(parent, text=" Внешние интеграции и сервисы ", padding=15)
-        frame.pack(fill="x", pady=5)
-
-        ttk.Label(
-            frame,
-            text="🔌 Скоро: Подключение сторонних систем и ботов",
-            font=("Segoe UI", 10, "bold")
-        ).pack(anchor="w", pady=(0, 10))
-
-        integrations = [
-            "• Webhooks для оповещения в Discord / Telegram при старте стрима",
-            "• Поддержка донатов (DonationAlerts / DonatePay)",
-            "• Автоматическое управление сценами OBS Studio через OBS WebSocket",
-            "• Интеграция с StreamDeck и внешними контроллерами"
-        ]
-
-        for item in integrations:
-            ttk.Label(frame, text=item, font=("Segoe UI", 9)).pack(anchor="w", pady=2)
 
     def update_auth_statuses(self):
         colors = theme_manager.get_theme_colors()
@@ -973,6 +1252,27 @@ class SettingsTab(ttk.Frame):
             new_config["app"]["check_interval"] = check_interval
             new_config["app"]["proxy_url"] = self.proxy_var.get().strip()
 
+            if hasattr(self, "overlay_token_var"):
+                new_config["app"]["overlay_token"] = self.overlay_token_var.get().strip()
+
+            if hasattr(self, "remote_overlay_url_var"):
+                raw_remote = self.remote_overlay_url_var.get().strip()
+                default_remote = "https://pub.cmdev.pw/StreamTail/overlay.html"
+                new_config["app"]["remote_overlay_url"] = raw_remote if raw_remote else default_remote
+
+            if hasattr(self, "ds_webhook_var"):
+                template_str = (
+                    self.announcement_template_text.get("1.0", tk.END).strip()
+                    if hasattr(self, "announcement_template_text") and self.announcement_template_text.winfo_exists()
+                    else ""
+                )
+                new_config["announcements"] = {
+                    "discord_webhook_url": self.ds_webhook_var.get().strip(),
+                    "telegram_bot_token": self.tg_token_var.get().strip(),
+                    "telegram_chat_id": self.tg_chat_var.get().strip(),
+                    "template": template_str
+                }
+
             selected_theme = self.theme_var.get()
             db.set_setting("theme_name", selected_theme)
 
@@ -1003,6 +1303,8 @@ class SettingsTab(ttk.Frame):
                 except Exception:
                     max_len, max_q, dup_cd = 150, 10, 15
 
+                existing_ignored = old_config.get("tts", {}).get("ignored_users", [])
+
                 new_config["tts"] = {
                     "enabled": self.tts_enabled_var.get(),
                     "voice": self.tts_voice_var.get().split(" ")[0],
@@ -1018,6 +1320,7 @@ class SettingsTab(ttk.Frame):
                     "skip_duplicates": self.tts_skip_dups_var.get(),
                     "duplicate_cooldown": dup_cd,
                     "blacklisted_users": self.tts_blacklist_var.get().strip(),
+                    "ignored_users": existing_ignored,
                     "regex_filter": self.tts_regex_var.get().strip(),
                     "platforms": {p: var.get() for p, var in getattr(self, "tts_plat_vars", {}).items()}
                 }
@@ -1026,12 +1329,12 @@ class SettingsTab(ttk.Frame):
             all_enabled_platforms = set()
 
             link_keys = {
-                "twitch": ["channel"],
-                "youtube": ["broadcast_id", "channel"],
-                "kick": ["channel", "token"],
-                "goodgame": ["channel"],
-                "livevk": ["owner_id", "token"],
-                "rutube": ["channel_id", "broadcast_id", "token"]
+                "twitch": ["channel", "proxy_url"],
+                "youtube": ["broadcast_id", "channel", "proxy_url"],
+                "kick": ["channel", "token", "proxy_url"],
+                "goodgame": ["channel", "proxy_url"],
+                "livevk": ["owner_id", "token", "proxy_url"],
+                "rutube": ["channel_id", "broadcast_id", "token", "proxy_url"]
             }
 
             for p_name in ["twitch", "youtube", "livevk", "kick", "rutube", "goodgame"]:

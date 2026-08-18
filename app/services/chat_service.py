@@ -47,9 +47,9 @@ class ChatService:
         parts = text.split(" ", 1)
         cmd = parts[0].lower()
 
-        if cmd == "!ping" and platform:
-            reply = f"@{author_name}, Pong! StreamTail работает исправно."
-            await self.send_message(platform, reply)
+        # if cmd == "!ping" and platform:
+        #     reply = f"@{author_name}, Pong! StreamTail работает исправно."
+        #     await self.send_message(platform, reply)
 
     async def send_message(self, platform: str, text: str, reply_parent_id: str | None = None) -> bool:
         plugin = self.plugin_manager.get(platform)

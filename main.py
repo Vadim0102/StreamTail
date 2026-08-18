@@ -1,5 +1,30 @@
 import sys
 import asyncio
+import tkinter as tk
+
+# Защита от бага сборщика мусора Tkinter (Variable/PhotoImage.__del__) в Python 3.12-3.14
+try:
+    _orig_var_del = tk.Variable.__del__
+    def _safe_var_del(self):
+        try:
+            _orig_var_del(self)
+        except (RuntimeError, Exception):
+            pass
+    tk.Variable.__del__ = _safe_var_del
+except Exception:
+    pass
+
+try:
+    _orig_photo_del = tk.PhotoImage.__del__
+    def _safe_photo_del(self):
+        try:
+            _orig_photo_del(self)
+        except (RuntimeError, Exception):
+            pass
+    tk.PhotoImage.__del__ = _safe_photo_del
+except Exception:
+    pass
+
 from app.core.app import StreamTailApp
 from app.utils.logger import logger
 from async_tkinter_loop import async_mainloop
@@ -8,8 +33,6 @@ from async_tkinter_loop import async_mainloop
 def main():
     logger.info("Запуск StreamTail...")
 
-    # Устанавливаем WindowsSelectorEventLoopPolicy только для старых версий Python (< 3.12).
-    # Начиная с Python 3.12+, ProactorEventLoop используется по умолчанию и работает стабильно.
     if sys.platform == "win32" and sys.version_info < (3, 12):
         try:
             asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
@@ -19,17 +42,12 @@ def main():
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
-    asyncio.get_event_loop().set_debug(True)
-    import logging
-    logging.getLogger("asyncio").setLevel(logging.DEBUG)
-
     app = StreamTailApp()
 
     # Планируем фоновую задачу загрузки плагинов
     loop.create_task(app.start_background())
 
     try:
-        # Передаем event_loop=loop, чтобы фоновые задачи выполнялись на одном loop с Tkinter
         async_mainloop(app.gui.root, event_loop=loop)
     except KeyboardInterrupt:
         logger.warning("Приложение завершено пользователем (Ctrl+C).")

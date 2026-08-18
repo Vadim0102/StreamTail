@@ -2,14 +2,13 @@ import asyncio
 import time
 from typing import Any
 from app.core.event_bus import EventBus, EventType
-from app.core.plugin_manager import PluginManager
 from app.utils.logger import logger
 
 
 class Scheduler:
     """Интеллектуальный планировщик периодического опроса платформ с механизмом Exponential Backoff."""
 
-    def __init__(self, event_bus: EventBus, plugin_manager: PluginManager) -> None:
+    def __init__(self, event_bus: EventBus, plugin_manager: Any) -> None:
         self.event_bus = event_bus
         self.plugin_manager = plugin_manager
         self.running = False
@@ -65,11 +64,16 @@ class Scheduler:
             failures = self._failures.get(platform_name, 0) + 1
             self._failures[platform_name] = failures
 
-            # Расчет экспоненциального штрафного времени (максимум 10 минут)
-            penalty = min(interval * (2 ** failures), 600)
-            self._next_allowed_check[platform_name] = time.time() + penalty
+            err_text = "Таймаут соединения" if "Timeout" in type(e).__name__ or "Connect" in type(e).__name__ else f"{e!r}"
 
-            logger.error(
-                f"Ошибка проверки статуса {platform_name} (сбой #{failures}): {e!r}. "
-                f"Пауза запросов на {penalty}с."
-            )
+            if failures == 1:
+                # Первичный одиночный сбой — пробуем в следующем стандартном цикле без паузы
+                self._next_allowed_check[platform_name] = time.time() + interval
+                logger.debug(f"Временный сбой проверки статуса {platform_name} (#1): {err_text}. Повтор через {interval}с.")
+            else:
+                penalty = min(interval * (2 ** (failures - 1)), 600)
+                self._next_allowed_check[platform_name] = time.time() + penalty
+                logger.warning(
+                    f"Ошибка проверки статуса {platform_name} (сбой #{failures}): {err_text}. "
+                    f"Пауза запросов на {penalty}с."
+                )

@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 from app.auth.oauth_server import wait_for_oauth_code
 from app.auth.token_store import set_token
 from app.utils.http_client import create_client
+from app.utils.log_redact import redact_dict
 from app.utils.logger import logger
 
 
@@ -93,7 +94,11 @@ class BaseOAuthHandler(ABC):
 
             access_token = data.get("access_token")
             if not access_token:
-                logger.error(f"{self.platform_name}: Сервер не вернул access_token. Ответ: {data}")
+                # Логируем ответ сервера с замаскированными чувствительными полями:
+                # даже при отсутствующем access_token ответ может содержать
+                # refresh_token/id_token или другие данные, которые не должны
+                # оседать в открытом виде в файле логов.
+                logger.error(f"{self.platform_name}: Сервер не вернул access_token. Ответ: {redact_dict(data)}")
                 return False
 
             expires_in = data.get("expires_in", 3600)

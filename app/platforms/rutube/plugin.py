@@ -141,7 +141,7 @@ class RutubePlugin(BasePlugin):
 
             try:
                 async with http_client.create_client(timeout=10.0) as client:
-                    url = "https://studio.rutube.ru/api/v2/video/stream/"
+                    url = "https://studio.rutube.ru/api/v2/video/stream/owner/?page=1&per_page=20"
                     resp = await client.get(url, headers=self.headers)
                     if resp.status_code == 200:
                         data = resp.json()
@@ -210,29 +210,39 @@ class RutubePlugin(BasePlugin):
 
         try:
             async with http_client.create_client(timeout=10.0) as client:
-                resp = await client.get("https://studio.rutube.ru/api/v2/video/stream/", headers=self.headers)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    results = data.get("results", []) if isinstance(data, dict) else data
-                    if isinstance(results, list) and results:
-                        last = results[0]
-                        b_id = str(last.get("id") or last.get("video") or "")
+                url = "https://studio.rutube.ru/api/v2/video/stream/owner/?page=1&per_page=20"
+                resp = await client.get(url, headers=self.headers)
+                if resp.status_code != 200:
+                    logger.warning(
+                        f"RUTUBE Студия: получение настроек последнего стрима вернуло статус {resp.status_code}: {resp.text[:200]!r}"
+                    )
+                    return {"found": False}
 
-                        if b_id:
-                            detail_resp = await client.get(f"https://studio.rutube.ru/api/v2/video/stream/{b_id}/", headers=self.headers)
-                            if detail_resp.status_code == 200:
-                                d_data = detail_resp.json()
-                                cat_val = d_data.get("category")
-                                cat_id = cat_val.get("id") if isinstance(cat_val, dict) else cat_val
-                                return {
-                                    "found": True,
-                                    "broadcast_id": b_id,
-                                    "title": d_data.get("title", ""),
-                                    "description": d_data.get("description", ""),
-                                    "category_id": cat_id or 22,
-                                    "is_adult": d_data.get("is_adult", False),
-                                    "is_hidden": d_data.get("is_hidden", False)
-                                }
+                data = resp.json()
+                results = data.get("results", []) if isinstance(data, dict) else data
+                if isinstance(results, list) and results:
+                    last = results[0]
+                    b_id = str(last.get("id") or last.get("video") or "")
+
+                    if b_id:
+                        detail_resp = await client.get(f"https://studio.rutube.ru/api/v2/video/stream/{b_id}/", headers=self.headers)
+                        if detail_resp.status_code == 200:
+                            d_data = detail_resp.json()
+                            cat_val = d_data.get("category")
+                            cat_id = cat_val.get("id") if isinstance(cat_val, dict) else cat_val
+                            return {
+                                "found": True,
+                                "broadcast_id": b_id,
+                                "title": d_data.get("title", ""),
+                                "description": d_data.get("description", ""),
+                                "category_id": cat_id or 22,
+                                "is_adult": d_data.get("is_adult", False),
+                                "is_hidden": d_data.get("is_hidden", False)
+                            }
+                        else:
+                            logger.warning(
+                                f"RUTUBE Студия: чтение деталей стрима {b_id} вернуло статус {detail_resp.status_code}: {detail_resp.text[:200]!r}"
+                            )
         except Exception as e:
             logger.debug(f"RUTUBE: Ошибка получения настроек последнего стрима: {e!r}")
         return {"found": False}
@@ -349,36 +359,57 @@ class RutubePlugin(BasePlugin):
                         return status
             except (httpx.RemoteProtocolError, httpx.ReadError) as e:
                 logger.debug(f"RUTUBE Studio API: мягкий сброс соединения сервером: {e!r}")
+                # Пробрасываем исключение дальше, чтобы планировщик распознал это как
+                # временный сбой сети (с ретраем/backoff), а не как реальный переход
+                # трансляции в оффлайн — иначе на каждый сетевой сбой будет улетать
+                # ложное уведомление "Rutube теперь ОФФЛАЙН", хотя стрим всё ещё идёт.
+                raise
             except Exception as e:
                 logger.debug(f"RUTUBE Studio API: ошибка опроса broadcast_id {self.broadcast_id}: {e!r}")
+                raise
 
         return status
 
     async def get_broadcasts(self) -> list:
-        if self.token:
-            try:
-                async with http_client.create_client(timeout=10.0) as client:
-                    resp = await client.get("https://studio.rutube.ru/api/v2/video/stream/", headers=self.headers)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        results = data.get("results", []) if isinstance(data, dict) else data
-                        if isinstance(results, list) and results:
-                            res_list = [
-                                {
-                                    "id": str(item.get("id") or item.get("video")),
-                                    "title": item.get("title", "Без названия"),
-                                    "description": item.get("description", ""),
-                                    "status": item.get("stream_status", "offline")
-                                }
-                                for item in results
-                            ]
-                            if res_list and not self._auto_broadcast_id:
-                                self._auto_broadcast_id = res_list[0]["id"]
-                            return res_list
-            except Exception as ex:
-                logger.debug(f"RUTUBE Студия: Сбой получения приватного списка трансляций: {ex!r}")
+        if not self.token:
+            return []
 
-        return []
+        try:
+            async with http_client.create_client(timeout=10.0) as client:
+                url = "https://studio.rutube.ru/api/v2/video/stream/owner/?page=1&per_page=20"
+                resp = await client.get(url, headers=self.headers)
+
+                if resp.status_code != 200:
+                    logger.warning(
+                        f"RUTUBE Студия: список трансляций вернул статус {resp.status_code}: {resp.text[:200]!r}"
+                    )
+                    return []
+
+                data = resp.json()
+                results = data.get("results", []) if isinstance(data, dict) else data
+                if not isinstance(results, list) or not results:
+                    logger.debug("RUTUBE Студия: список трансляций пуст (0 записей на сервере).")
+                    return []
+
+                res_list = [
+                    {
+                        "id": str(item.get("id") or item.get("video") or ""),
+                        "title": item.get("title", "Без названия"),
+                        "description": item.get("description", ""),
+                        "status": item.get("stream_status", "offline")
+                    }
+                    for item in results
+                    if item.get("id") or item.get("video")
+                ]
+
+                if res_list and not self._auto_broadcast_id:
+                    self._auto_broadcast_id = res_list[0]["id"]
+
+                return res_list
+
+        except Exception as ex:
+            logger.debug(f"RUTUBE Студия: Сбой получения приватного списка трансляций: {ex!r}")
+            return []
 
     async def _update_stream_info(self, broadcast_id: str, **kwargs) -> str:
         try:

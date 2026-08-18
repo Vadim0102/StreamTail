@@ -4,6 +4,7 @@ import time
 import random
 from app.core.schemas import ChatMessage, ChatAuthor
 from app.utils import http_client
+from app.utils.log_redact import redact_proxy_url
 from app.utils.logger import logger
 from app.core import __version__ as version
 
@@ -64,6 +65,7 @@ class TwitchIRCClient:
         self._writer = None
         self._sent_echoes = []
         self._extra_emotes = {}
+        self._history_loaded_once = False
 
     def register_sent_echo(self, echo_id: str):
         self._sent_echoes.append(echo_id)
@@ -205,7 +207,7 @@ class TwitchIRCClient:
 
                 proxy = http_client.get_proxy_settings()
                 if proxy:
-                    logger.debug(f"Twitch Chat IRC: Чат маршрутизируется через прокси-сервер {proxy}")
+                    logger.debug(f"Twitch Chat IRC: Чат маршрутизируется через прокси-сервер {redact_proxy_url(proxy)}")
                     reader, writer = await http_client.open_proxied_connection(
                         "irc.chat.twitch.tv", 6697, proxy_url=proxy, ssl_context=ssl_context
                     )
@@ -404,8 +406,16 @@ class TwitchIRCClient:
                     if not bus:
                         return
 
+                    # "Историческими" помечаем только сообщения самой первой подгрузки
+                    # за время жизни клиента. При последующих реконнектах тот же запрос
+                    # используется для докачки live-сообщений, пришедших во время
+                    # разрыва соединения — их нужно обработать как обычные, а не
+                    # молча проглотить как "старые".
+                    is_history = not self._history_loaded_once
+                    self._history_loaded_once = True
+
                     for raw_line in messages:
-                        msg = self._parse_irc_message(raw_line.strip(), channel_login, is_history=True)
+                        msg = self._parse_irc_message(raw_line.strip(), channel_login, is_history=is_history)
                         if msg:
                             bus.emit("chat.message_received", msg.to_dict())
         except Exception as e:
