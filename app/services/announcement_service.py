@@ -49,43 +49,48 @@ class AnnouncementService:
         platform_cfg = self.config.get("platforms", {})
 
         for name, plugin in self.plugin_manager.all().items():
-            p_lower = name.lower()
-            if not plugin.enabled or not platform_cfg.get(p_lower, {}).get("enabled", True):
+            instance_id = name.lower()
+            p_lower = instance_id.split("__", 1)[0]
+            if not plugin.enabled or not platform_cfg.get(instance_id, {}).get("enabled", True):
                 continue
 
             if p_lower == "twitch":
                 slug = plugin.channel_slug
                 if slug:
-                    links["twitch"] = f"https://twitch.tv/{slug}"
+                    links.setdefault("twitch", f"https://twitch.tv/{slug}")
             elif p_lower == "youtube":
                 bid = plugin.broadcast_id
                 if bid and len(bid) == 11 and "/" not in bid:
-                    links["youtube"] = f"https://youtube.com/watch?v={bid}"
+                    links.setdefault("youtube", f"https://youtube.com/watch?v={bid}")
                 else:
                     raw_ch = plugin.config.get("channel") or plugin.config.get("broadcast_id") or ""
                     if raw_ch:
                         ch_clean = raw_ch.strip().lstrip("@")
-                        links["youtube"] = f"https://youtube.com/@{ch_clean}/live" if not raw_ch.startswith(
-                            "http") else raw_ch
+                        links.setdefault(
+                            "youtube",
+                            f"https://youtube.com/@{ch_clean}/live" if not raw_ch.startswith("http") else raw_ch,
+                        )
             elif p_lower == "livevk":
                 owner = plugin.owner_id
                 if owner:
-                    links["livevk"] = f"https://live.vkvideo.ru/{owner}"
+                    links.setdefault("livevk", f"https://live.vkvideo.ru/{owner}")
             elif p_lower == "kick":
                 slug = plugin.channel_slug
                 if slug:
-                    links["kick"] = f"https://kick.com/{slug}"
+                    links.setdefault("kick", f"https://kick.com/{slug}")
             elif p_lower == "goodgame":
                 slug = plugin.channel_slug
                 if slug:
-                    links["goodgame"] = f"https://goodgame.ru/{slug}"
+                    links.setdefault("goodgame", f"https://goodgame.ru/{slug}")
             elif p_lower == "rutube":
                 bid = plugin.broadcast_id
                 if bid:
-                    links["rutube"] = f"https://rutube.ru/video/{bid}" if len(
-                        bid) == 32 else f"https://rutube.ru/plp/{plugin.channel_id}"
+                    links.setdefault(
+                        "rutube",
+                        f"https://rutube.ru/video/{bid}" if len(bid) == 32 else f"https://rutube.ru/plp/{plugin.channel_id}",
+                    )
                 elif plugin.channel_id:
-                    links["rutube"] = f"https://rutube.ru/plp/{plugin.channel_id}"
+                    links.setdefault("rutube", f"https://rutube.ru/plp/{plugin.channel_id}")
 
         return links
 

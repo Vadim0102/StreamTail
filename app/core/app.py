@@ -1,4 +1,5 @@
 import asyncio
+import re
 import time
 from typing import Any
 
@@ -11,9 +12,9 @@ from app.services.game_service import GameService
 from app.services.notification_service import NotificationService
 from app.services.stream_service import StreamService
 from app.services.tts_service import TTSService
-from app.ui.desktop.main_window import StreamTailGUI
 from app.ui.web.api import broadcast_chat_message_to_web, start_web_server, stop_web_server
 from app.utils.config import load_config, save_config
+from app.utils.text_utils import is_chat_command
 from app.utils.http_client import close_shared_client
 from app.utils.logger import logger
 
@@ -32,11 +33,12 @@ class StreamTailApp:
         self.notification_service = NotificationService(self.event_bus)
         self.tts_service = TTSService(self.config, self.event_bus)
         self.chat_service = ChatService(self.plugin_manager, self.event_bus)
+        self.platform_status: dict[str, dict[str, Any]] = {}
+        self.gui: Any | None = None
 
         self._register_services()
 
         self.scheduler = Scheduler(self.event_bus, self.plugin_manager)
-        self.gui = StreamTailGUI(self)
 
     def _register_services(self) -> None:
         container.register("event_bus", self.event_bus)
@@ -46,27 +48,27 @@ class StreamTailApp:
         container.register("tts", self.tts_service)
         container.register("chat", self.chat_service)
 
-    async def start_background(self) -> None:
+    async def start_background(self, start_web: bool = True) -> None:
         logger.info("Инициализация сервисов и загрузка плагинов...")
         self.plugin_manager.load_plugins()
 
-        start_web_server(self)
+        if start_web:
+            start_web_server(self)
         self.tts_service.start()
 
         self._setup_event_subscriptions()
 
-        platform_config = self.config.get("platforms", {})
-        for name, plugin in self.plugin_manager.all().items():
-            if platform_config.get(name.lower(), {}).get("enabled", True):
-                plugin.enable()
-                if hasattr(plugin, "start_chat_listener"):
-                    asyncio.create_task(plugin.start_chat_listener())
+        for plugin in self.plugin_manager.all().values():
+            if plugin.enabled and hasattr(plugin, "start_chat_listener"):
+                asyncio.create_task(plugin.start_chat_listener())
 
         self.event_bus.emit(EventType.PLUGINS_LOADED, {"plugins": list(self.plugin_manager.all().keys())})
         self.scheduler.start(interval=self.config.get("app", {}).get("check_interval", 15))
         logger.info("Фоновая инициализация завершена.")
 
     def _setup_event_subscriptions(self) -> None:
+        self.event_bus.subscribe(EventType.STREAM_STATUS_CHECKED, self._cache_platform_status)
+
         def _should_send_to_overlay(data: dict[str, Any]) -> bool:
             if not data or not isinstance(data, dict) or data.get("is_history"):
                 return False
@@ -76,7 +78,7 @@ class StreamTailApp:
 
         self.event_bus.subscribe(
             EventType.CHAT_MESSAGE_RECEIVED,
-            lambda d: asyncio.create_task(broadcast_chat_message_to_web(d)) if _should_send_to_overlay(d) else None,
+            lambda d: self._broadcast_chat_message(d) if _should_send_to_overlay(d) else None,
         )
         self.event_bus.subscribe(
             EventType.CHAT_MESSAGE_ID_UPDATED,
@@ -110,23 +112,77 @@ class StreamTailApp:
             ),
         )
 
+    def _cache_platform_status(self, data: dict[str, Any]) -> None:
+        platform = data.get("platform")
+        if platform:
+            self.platform_status[platform] = dict(data)
+
+    def _broadcast_chat_message(self, data: dict[str, Any]) -> None:
+        platform = str(data.get("platform", "")).lower()
+        plugin = self.plugin_manager.get(platform)
+        platform_config = self.config.get("platforms", {}).get(platform, {}) or {}
+        overlay_config = self.config.get("overlay", {}) or {}
+        command_prefixes = overlay_config.get(
+            "command_prefixes",
+            self.config.get("tts", {}).get("command_prefixes", "!./?$#"),
+        )
+        is_command = is_chat_command(str(data.get("text", "")), command_prefixes)
+        channel = ""
+        if plugin:
+            channel = (
+                getattr(plugin, "channel_slug", "")
+                or getattr(plugin, "owner_id", "")
+                or platform_config.get("channel_id", "")
+                or platform_config.get("channel", "")
+                or getattr(plugin, "broadcast_id", "")
+                or platform_config.get("broadcast_id", "")
+            )
+        payload = {
+            **data,
+            "channel": str(channel or "").strip(),
+            "channel_label": str(platform_config.get("display_name") or "").strip(),
+            "hide_from_overlay": bool(overlay_config.get("hide_commands", False) and is_command),
+        }
+        configured_color = str(
+            platform_config.get("brand_color") or platform_config.get("color") or ""
+        ).strip()
+        plugin_color = configured_color or (getattr(plugin, "brand_color", "") if plugin else "")
+        if plugin_color and re.fullmatch(r"#[0-9a-fA-F]{6}", str(plugin_color)):
+            payload["platform_color"] = plugin_color
+        configured_name = str(platform_config.get("display_name") or "").strip()
+        if configured_name:
+            payload["platform_name"] = configured_name
+        elif plugin and getattr(plugin, "display_name", None):
+            payload["platform_name"] = plugin.display_name
+        asyncio.create_task(broadcast_chat_message_to_web(payload))
+
     def update_app_config(self, new_config: dict[str, Any]) -> None:
         if new_config is not self.config:
             self.config.clear()
             self.config.update(new_config)
 
         save_config(self.config)
+        self.tts_service.config = self.config.get("tts", {})
+        existing_plugins = set(self.plugin_manager.all())
+        self.plugin_manager.load_plugins()
         platform_config = self.config.get("platforms", {})
+        removed_plugins = set(self.plugin_manager.all()) - set(platform_config)
+        for name in removed_plugins:
+            plugin = self.plugin_manager.all().pop(name)
+            plugin.disable()
+            self.platform_status.pop(name, None)
+            if hasattr(plugin, "stop_chat_listener"):
+                asyncio.create_task(plugin.stop_chat_listener())
 
         for name, plugin in self.plugin_manager.all().items():
-            plugin_cfg = platform_config.get(name.lower(), {})
+            plugin_cfg = platform_config.get(name, {})
             plugin.config = plugin_cfg
             was_enabled = plugin.enabled
-            should_be_enabled = plugin_cfg.get("enabled", True)
+            should_be_enabled = plugin_cfg.get("enabled", name in platform_config)
 
             if should_be_enabled:
                 plugin.enable()
-                if not was_enabled and hasattr(plugin, "start_chat_listener"):
+                if (name not in existing_plugins or not was_enabled) and hasattr(plugin, "start_chat_listener"):
                     asyncio.create_task(plugin.start_chat_listener())
             else:
                 plugin.disable()
@@ -194,7 +250,15 @@ class StreamTailApp:
         self.tts_service.stop()
 
         try:
-            loop = asyncio.get_event_loop()
+            loop = None
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                try:
+                    loop = asyncio.get_event_loop_policy().get_event_loop()
+                except Exception:
+                    pass
+
             if loop and loop.is_running():
                 for name, plugin in self.plugin_manager.all().items():
                     if hasattr(plugin, "stop_chat_listener"):

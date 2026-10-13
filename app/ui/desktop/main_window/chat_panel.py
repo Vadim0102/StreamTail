@@ -47,6 +47,36 @@ class EmoteCache:
 _emote_cache = EmoteCache(max_size=500)
 
 
+def _platform_type(platform: str) -> str:
+    return platform.lower().split("__", 1)[0]
+
+
+def _channel_label(plugin) -> str:
+    if not plugin:
+        return ""
+    config = getattr(plugin, "config", {})
+    target = (
+        getattr(plugin, "channel_slug", "")
+        or getattr(plugin, "owner_id", "")
+        or config.get("channel_id", "")
+        or config.get("channel", "")
+        or config.get("broadcast_id", "")
+    )
+    if target:
+        target = str(target).strip().rstrip("/")
+        if "://" in target:
+            target = target.split("://", 1)[1].split("/", 1)[-1]
+        parts = [part for part in target.split("/") if part]
+        if parts and parts[-1].lower() in {"live", "videos", "streams"} and len(parts) > 1:
+            target = parts[-2]
+        elif parts:
+            target = parts[-1]
+        return target.lstrip("@")
+
+    suffix = str(getattr(plugin, "instance_id", "")).partition("__")[2]
+    return f"канал {suffix}" if suffix else "канал"
+
+
 def _get_emote_disk_path(url: str) -> Path:
     """Возвращает путь к постоянному дисковому кэшу эмодзи в AppData."""
     cache_dir = get_app_data_dir() / "cache" / "emotes"
@@ -70,6 +100,7 @@ class ChatView(ttk.Frame):
         self._emote_redraw_timer = None
 
         self._build_ui()
+        self._refresh_chat_targets()
         self._subscribe_events()
 
     def _subscribe_events(self):
@@ -77,12 +108,42 @@ class ChatView(ttk.Frame):
         self.app_core.event_bus.subscribe("chat.message_deleted", self._on_chat_message_deleted)
         self.app_core.event_bus.subscribe("chat.user_banned", self._on_chat_user_banned)
         self.app_core.event_bus.subscribe("chat.message_id_updated", self._on_chat_message_id_updated)
+        self.app_core.event_bus.subscribe("plugins.loaded", self._on_plugins_loaded)
 
     def unsubscribe_events(self):
         self.app_core.event_bus.unsubscribe("chat.message_received", self._on_chat_message_received)
         self.app_core.event_bus.unsubscribe("chat.message_deleted", self._on_chat_message_deleted)
         self.app_core.event_bus.unsubscribe("chat.user_banned", self._on_chat_user_banned)
         self.app_core.event_bus.unsubscribe("chat.message_id_updated", self._on_chat_message_id_updated)
+        self.app_core.event_bus.unsubscribe("plugins.loaded", self._on_plugins_loaded)
+
+    def _on_plugins_loaded(self, data):
+        self._refresh_chat_targets()
+
+    def _refresh_chat_targets(self):
+        options = ["Все активные"]
+        self.chat_target_map = {"Все активные": None}
+        for instance_id, plugin in self.app_core.plugin_manager.all().items():
+            if not plugin.enabled:
+                continue
+            platform = _platform_type(instance_id)
+            platform_label = {
+                "twitch": "Twitch", "youtube": "YouTube", "kick": "Kick",
+                "livevk": "VK Live", "goodgame": "GoodGame", "rutube": "RUTUBE",
+            }.get(platform, platform.capitalize())
+            label = f"{platform_label} · {_channel_label(plugin)}"
+            if label in self.chat_target_map:
+                label = f"{label} ({instance_id.partition('__')[2] or '1'})"
+                suffix = 2
+                base_label = label
+                while label in self.chat_target_map:
+                    label = f"{base_label} #{suffix}"
+                    suffix += 1
+            options.append(label)
+            self.chat_target_map[label] = instance_id
+        self.chat_target_combo.configure(values=options)
+        if self.chat_target_var.get() not in self.chat_target_map:
+            self.chat_target_var.set("Все активные")
 
     def sync_history_from(self, other_chat_view):
         """Синхронизирует уже полученные сообщения из другого виджета чата."""
@@ -102,7 +163,9 @@ class ChatView(ttk.Frame):
     def clear_platform_chat(self, platform: str):
         platform = platform.lower()
         self.visible_messages = [
-            m for m in self.visible_messages if m.get("platform", "").lower() != platform
+            m for m in self.visible_messages
+            if m.get("platform", "").lower() != platform
+            and _platform_type(m.get("platform", "")) != platform
         ]
         self._redraw_all_messages()
 
@@ -208,9 +271,9 @@ class ChatView(ttk.Frame):
         self.reply_platform = None
 
     def start_reply(self, platform, author_name, msg_id):
-        for val in self.chat_target_combo['values']:
-            if val.lower() == platform.lower():
-                self.chat_target_var.set(val)
+        for label, instance_id in self.chat_target_map.items():
+            if instance_id and instance_id.lower() == platform.lower():
+                self.chat_target_var.set(label)
                 break
 
         self.reply_parent_id = msg_id
@@ -249,7 +312,9 @@ class ChatView(ttk.Frame):
             if target == "Все активные":
                 await chat_service.send_global_message(text)
             else:
-                await chat_service.send_message(target.lower(), text, reply_parent_id=reply_id)
+                target_instance = self.chat_target_map.get(target)
+                if target_instance:
+                    await chat_service.send_message(target_instance, text, reply_parent_id=reply_id)
 
         asyncio.create_task(do_send())
 
@@ -463,6 +528,7 @@ class ChatView(ttk.Frame):
 
     def _append_chat_message_gui(self, platform, author, text, msg_id, author_id, timestamp, badges=None):
         platform = platform.lower()
+        platform_type = _platform_type(platform)
 
         if author.startswith("@"):
             author = author[1:]
@@ -479,8 +545,8 @@ class ChatView(ttk.Frame):
 
         self.chat_text.insert(tk.END, f"[{ts}] ", "time")
 
-        p_photo = None
         plugin = self.app_core.plugin_manager.get(platform)
+        p_photo = None
         if plugin and hasattr(plugin, "get_icon_photo"):
             try:
                 p_photo = plugin.get_icon_photo()
@@ -490,9 +556,20 @@ class ChatView(ttk.Frame):
         if p_photo:
             self.chat_text.image_create(tk.END, image=p_photo, align="center")
             self.chat_text.insert(tk.END, " ")
-        else:
-            tag_name = f"{platform}_tag" if f"{platform}_tag" in self.chat_text.tag_names() else "other_tag"
-            self.chat_text.insert(tk.END, f"[{platform.upper()}] ", tag_name)
+
+        if plugin:
+            from app.ui.desktop.main_window.theme import BRAND_COLORS
+            from app.utils import theme_manager
+            theme_name = theme_manager.get_current_theme_name()
+            theme_type = "light" if "Светлая" in theme_name else "dark"
+            accent = getattr(plugin, "brand_color", None) or BRAND_COLORS[theme_type].get(platform_type, BRAND_COLORS[theme_type]["twitch"])["accent"]
+            platform_tag = f"chat_platform_{platform}"
+            self.chat_text.tag_configure(platform_tag, foreground=accent, font=("Segoe UI", 8, "bold"))
+            self.chat_text.insert(tk.END, _channel_label(plugin), platform_tag)
+            self.chat_text.insert(tk.END, " ")
+        elif not p_photo and platform != "sys":
+            tag_name = f"{platform_type}_tag" if f"{platform_type}_tag" in self.chat_text.tag_names() else "other_tag"
+            self.chat_text.insert(tk.END, "● ", tag_name)
 
         if badges:
             for b_key in badges:
@@ -504,7 +581,9 @@ class ChatView(ttk.Frame):
                 except Exception:
                     pass
 
-        name_tag = f"{platform}_name" if f"{platform}_name" in self.chat_text.tag_names() else "other_name"
+        name_tag = f"{platform_type}_name" if f"{platform_type}_name" in self.chat_text.tag_names() else "other_name"
+        if plugin:
+            self.chat_text.tag_configure(name_tag, foreground=accent, font=("Segoe UI", 10, "bold"))
         self.chat_text.insert(tk.END, f"{author}: ", name_tag)
 
         from app.utils import theme_manager

@@ -312,6 +312,11 @@ class LiveVKChatClient:
                             items = res_json.get("data") or res_json.get("items") or res_json.get("messages")
                             if isinstance(items, list) and items:
                                 history_items = items
+                                try:
+                                    from app.utils import raw_log
+                                    raw_log.write_raw("livevk", {"history": items}, event="history_fetch", redact=True)
+                                except Exception:
+                                    pass
                                 logger.debug(f"VK Live Chat: Успешно загружена история ({len(items)} сообщ.) через {url}")
                                 break
                     except Exception as e:
@@ -325,6 +330,11 @@ class LiveVKChatClient:
             bus = container.get("event_bus")
             if bus:
                 for item in reversed(history_items):
+                    try:
+                        from app.utils import raw_log
+                        raw_log.write_raw("livevk", item, event="history_item", redact=True)
+                    except Exception:
+                        pass
                     msg = self._parse_chat_message(item, is_history=True)
                     if msg:
                         bus.emit("chat.message_received", msg.to_dict())
@@ -332,7 +342,7 @@ class LiveVKChatClient:
         from app.core.service_container import container
         bus = container.get("event_bus")
         if bus:
-            bus.emit("chat.history_loaded", {"platform": "livevk"})
+            bus.emit("chat.history_loaded", {"platform": self.plugin.instance_id})
 
     async def _poll_chat_loop(self):
         await asyncio.sleep(3)
@@ -369,6 +379,11 @@ class LiveVKChatClient:
                                 bus = container.get("event_bus")
                                 if bus:
                                     for item in reversed(items):
+                                        try:
+                                            from app.utils import raw_log
+                                            raw_log.write_raw("livevk", item, event="recent_item", redact=True)
+                                        except Exception:
+                                            pass
                                         msg = self._parse_chat_message(item, is_history=False)
                                         if msg:
                                             bus.emit("chat.message_received", msg.to_dict())
@@ -413,6 +428,91 @@ class LiveVKChatClient:
 
         return ""
 
+    @staticmethod
+    def _walk_response_objects(payload, max_depth=8):
+        pending = [(payload, 0)]
+        while pending:
+            value, depth = pending.pop()
+            if depth > max_depth:
+                continue
+            if isinstance(value, dict):
+                yield value
+                pending.extend((child, depth + 1) for child in value.values())
+            elif isinstance(value, list):
+                pending.extend((child, depth + 1) for child in value)
+
+    @classmethod
+    def _extract_chat_channels(cls, payload) -> list[str]:
+        channel_keys = {
+            "wschatchannel",
+            "ws_chat_channel",
+            "centrifugochannel",
+            "centrifugo_channel",
+            "chatchannel",
+            "chat_channel",
+            "channelid",
+            "channel_id",
+            "channel",
+            "topic",
+        }
+        channels = []
+        for item in cls._walk_response_objects(payload):
+            for key, value in item.items():
+                if str(key).replace("-", "_").lower() not in channel_keys:
+                    continue
+                if isinstance(value, (str, int)) and not isinstance(value, bool):
+                    candidate = str(value).strip()
+                    if candidate and candidate not in channels:
+                        channels.append(candidate)
+        return channels
+
+    @classmethod
+    def _extract_owner_ids(cls, payload) -> list[str]:
+        owner_ids = []
+        for item in cls._walk_response_objects(payload):
+            owner = item.get("owner")
+            if isinstance(owner, dict):
+                owner_id = owner.get("id") or owner.get("ownerId") or owner.get("owner_id")
+                if owner_id:
+                    candidate = str(owner_id).strip()
+                    if candidate and candidate not in owner_ids:
+                        owner_ids.append(candidate)
+            for key in ("ownerId", "owner_id"):
+                owner_id = item.get(key)
+                if owner_id:
+                    candidate = str(owner_id).strip()
+                    if candidate and candidate not in owner_ids:
+                        owner_ids.append(candidate)
+        return owner_ids
+
+    @staticmethod
+    def _extract_response_ids(payload) -> list[str]:
+        response_ids = []
+        pending = [payload]
+        while pending:
+            item = pending.pop(0)
+            if not isinstance(item, dict):
+                continue
+            direct_id = item.get("id")
+            if direct_id:
+                candidate = str(direct_id).strip()
+                if candidate and candidate not in response_ids:
+                    response_ids.append(candidate)
+            for key in ("data", "result", "public_video_stream"):
+                child = item.get(key)
+                if isinstance(child, dict):
+                    pending.append(child)
+        return response_ids
+
+    @classmethod
+    def _response_shape(cls, payload) -> list[str]:
+        keys = set()
+        for item in cls._walk_response_objects(payload, max_depth=4):
+            keys.update(str(key) for key in item)
+            if len(keys) >= 40:
+                break
+        return sorted(keys)[:40]
+
     async def _fetch_channel_chat_info(self) -> tuple[list[str], str]:
         chat_channels = []
         ws_token = ""
@@ -432,13 +532,23 @@ class LiveVKChatClient:
                     resp_cu = await client.get(url_chat_user, headers=headers)
                     if resp_cu.status_code == 200:
                         data_cu = resp_cu.json()
-                        ws_ch = data_cu.get("wsChatChannel") or data_cu.get("channel") or data_cu.get("channelId")
-                        if ws_ch:
-                            chat_channels.append(str(ws_ch))
+                        logger.debug(
+                            "VK Live Chat: chat/user/ вернул HTTP 200; поля ответа={}.",
+                            self._response_shape(data_cu),
+                        )
+                        for channel in self._extract_chat_channels(data_cu):
+                            if channel not in chat_channels:
+                                chat_channels.append(channel)
 
-                        owner_id = data_cu.get("owner", {}).get("id")
-                        if owner_id:
-                            chat_channels.append(f"channel-chat:{owner_id}")
+                        for owner_id in self._extract_owner_ids(data_cu):
+                            channel = f"channel-chat:{owner_id}"
+                            if channel not in chat_channels:
+                                chat_channels.append(channel)
+                    else:
+                        logger.debug(
+                            "VK Live Chat: chat/user/ вернул HTTP {}.",
+                            resp_cu.status_code,
+                        )
                 except Exception as e:
                     logger.debug(f"VK Live Chat: Ошибка при запросе chat/user/: {e!r}")
 
@@ -452,20 +562,33 @@ class LiveVKChatClient:
                         resp_f = await client.get(url_f, headers=headers)
                         if resp_f.status_code == 200:
                             data_f = resp_f.json()
-                            ch_val = (
-                                data_f.get("chatChannel") or
-                                data_f.get("chat", {}).get("channel") or
-                                data_f.get("channel", {}).get("chatChannel") or
-                                data_f.get("public_video_stream", {}).get("chatChannel")
+                            logger.debug(
+                                "VK Live Chat: {} вернул HTTP 200; поля ответа={}.",
+                                url_f.removeprefix("https://api.live.vkvideo.ru/v1"),
+                                self._response_shape(data_f),
                             )
-                            if ch_val and str(ch_val) not in chat_channels:
-                                chat_channels.append(str(ch_val))
+                            for channel in self._extract_chat_channels(data_f):
+                                if channel not in chat_channels:
+                                    chat_channels.append(channel)
 
-                            owner_id = data_f.get("owner", {}).get("id") or data_f.get("id")
-                            if owner_id and f"channel-chat:{owner_id}" not in chat_channels:
-                                chat_channels.append(f"channel-chat:{owner_id}")
-                    except Exception:
-                        pass
+                            owner_ids = self._extract_owner_ids(data_f)
+                            owner_ids.extend(self._extract_response_ids(data_f))
+                            for owner_id in owner_ids:
+                                channel = f"channel-chat:{owner_id}"
+                                if owner_id and channel not in chat_channels:
+                                    chat_channels.append(channel)
+                        else:
+                            logger.debug(
+                                "VK Live Chat: {} вернул HTTP {}.",
+                                url_f.removeprefix("https://api.live.vkvideo.ru/v1"),
+                                resp_f.status_code,
+                            )
+                    except Exception as e:
+                        logger.debug(
+                            "VK Live Chat: ошибка запроса {}: {!r}",
+                            url_f.removeprefix("https://api.live.vkvideo.ru/v1"),
+                            e,
+                        )
 
         except Exception as ex:
             logger.debug(f"VK Live Chat: исключение в _fetch_channel_chat_info: {ex!r}")
@@ -811,7 +934,7 @@ class LiveVKChatClient:
 
             return ChatMessage(
                 id=msg_id,
-                platform="livevk",
+                platform=self.plugin.instance_id,
                 author=author,
                 text=text,
                 timestamp=timestamp,

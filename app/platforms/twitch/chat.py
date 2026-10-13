@@ -2,10 +2,14 @@ import asyncio
 import ssl
 import time
 import random
+import re
+from collections import OrderedDict
 from app.core.schemas import ChatMessage, ChatAuthor
 from app.utils import http_client
 from app.utils.log_redact import redact_proxy_url
 from app.utils.logger import logger
+from app.utils import raw_log
+
 from app.core import __version__ as version
 
 
@@ -64,11 +68,42 @@ class TwitchIRCClient:
         self._chat_running = False
         self._writer = None
         self._sent_echoes = []
+        self._auth_user_login = ""
         self._extra_emotes = {}
         self._history_loaded_once = False
+        # Дедуп по msg_id (общий для live-сообщений и подгрузки истории). Без
+        # него каждый реконнект IRC заново озвучивал/показывал последние ~50
+        # сообщений канала, потому что recent-messages.robotty.de всегда
+        # отдаёт один и тот же "хвост" чата целиком, а не только сообщения,
+        # пропущенные во время разрыва соединения.
+        self._processed_msg_ids = OrderedDict()
+        self._max_processed_ids = 1000
 
-    def register_sent_echo(self, echo_id: str):
-        self._sent_echoes.append(echo_id)
+    def register_sent_echo(self, echo_id: str, text: str):
+        self._sent_echoes.append({
+            "id": echo_id,
+            "text": text,
+            "timestamp": time.monotonic(),
+        })
+        self._sent_echoes = self._sent_echoes[-100:]
+
+    def _consume_sent_echo(self, message: ChatMessage) -> str | None:
+        now = time.monotonic()
+        self._sent_echoes = [
+            echo for echo in self._sent_echoes
+            if now - echo["timestamp"] <= 30
+        ]
+        if not self._auth_user_login or message.author.name.lower() != self._auth_user_login.lower():
+            return None
+        message_text = re.sub(
+            r'<img[^>]*\balt=":([^"]+):"[^>]*>',
+            r"\1",
+            message.text,
+        )
+        for index, echo in enumerate(self._sent_echoes):
+            if echo["text"] == message_text:
+                return self._sent_echoes.pop(index)["id"]
+        return None
 
     async def start(self):
         if self._chat_running:
@@ -150,7 +185,10 @@ class TwitchIRCClient:
                 logger.debug(f"FFZ API: {e!r}")
 
         try:
-            async with http_client.create_client(timeout=8.0) as client:
+            # Таймаут увеличен с 8 до 15с: при работе через socks5-прокси (см. лог)
+            # запросы к FFZ/BTTV/7TV стабильно не укладывались в 8с и падали с
+            # ConnectError/ConnectTimeout при каждом реконнекте.
+            async with http_client.create_client(timeout=15.0) as client:
                 # Все 4 источника кастомных смайлов запрашиваются одновременно!
                 await asyncio.gather(
                     fetch_7tv_global(client),
@@ -198,6 +236,7 @@ class TwitchIRCClient:
                 if self.plugin.token:
                     await self.plugin._ensure_token_valid()
                     auth_user = await self.plugin._fetch_auth_user_login()
+                self._auth_user_login = auth_user
 
                 if not auth_user or not self.plugin.token:
                     auth_user = f"justinfan{random.randint(10000, 99999)}"
@@ -238,6 +277,12 @@ class TwitchIRCClient:
 
                     line = line_bytes.decode("utf-8", errors="ignore").strip()
 
+                    # write maximally raw IRC line into raw logs (best-effort)
+                    try:
+                        raw_log.write_raw("twitch", {"irc_line": line}, event="irc_line")
+                    except Exception:
+                        pass
+
                     if line.startswith("PING"):
                         writer.write("PONG :tmi.twitch.tv\r\n".encode())
                         await writer.drain()
@@ -265,19 +310,7 @@ class TwitchIRCClient:
             return
 
         if "USERSTATE" in line and "GLOBALUSERSTATE" not in line:
-            try:
-                tag_str = line.split(" ", 1)[0][1:]
-                tags = dict(item.split("=", 1) for item in tag_str.split(";") if "=" in item)
-                real_id = tags.get("id")
-                if real_id and self._sent_echoes:
-                    old_id = self._sent_echoes.pop(0)
-                    bus.emit("chat.message_id_updated", {
-                        "platform": "twitch",
-                        "old_id": old_id,
-                        "new_id": real_id
-                    })
-            except Exception:
-                pass
+            return
 
         elif "CLEARMSG" in line:
             try:
@@ -285,7 +318,7 @@ class TwitchIRCClient:
                 tags = dict(item.split("=", 1) for item in tag_str.split(";") if "=" in item)
                 target_msg_id = tags.get("target-msg-id")
                 if target_msg_id:
-                    bus.emit("chat.message_deleted", {"platform": "twitch", "msg_id": target_msg_id})
+                    bus.emit("chat.message_deleted", {"platform": self.plugin.instance_id, "msg_id": target_msg_id})
             except Exception:
                 pass
 
@@ -295,13 +328,26 @@ class TwitchIRCClient:
                 if len(parts) >= 2:
                     target_user = parts[1].strip()
                     if target_user:
-                        bus.emit("chat.user_banned", {"platform": "twitch", "username": target_user})
+                        bus.emit("chat.user_banned", {"platform": self.plugin.instance_id, "username": target_user})
             except Exception:
                 pass
 
         elif "PRIVMSG" in line:
             msg = self._parse_irc_message(line, login)
             if msg:
+                echo_id = self._consume_sent_echo(msg)
+                if echo_id:
+                    if msg.id:
+                        bus.emit("chat.message_id_updated", {
+                            "platform": self.plugin.instance_id,
+                            "old_id": echo_id,
+                            "new_id": msg.id,
+                        })
+                    return
+                if msg.id:
+                    self._processed_msg_ids[msg.id] = True
+                    if len(self._processed_msg_ids) > self._max_processed_ids:
+                        self._processed_msg_ids.popitem(last=False)
                 bus.emit("chat.message_received", msg.to_dict())
 
     def _parse_irc_message(self, line: str, channel_login: str, is_history: bool = False) -> ChatMessage | None:
@@ -381,7 +427,7 @@ class TwitchIRCClient:
 
             return ChatMessage(
                 id=msg_id,
-                platform="twitch",
+                platform=self.plugin.instance_id,
                 author=author,
                 text=message_text,
                 timestamp=timestamp,
@@ -395,7 +441,7 @@ class TwitchIRCClient:
         try:
             url = f"https://recent-messages.robotty.de/api/v2/recent-messages/{channel_login}"
             headers = {"User-Agent": f"StreamTail/{version}"}
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(timeout=15.0) as client:
                 resp = await client.get(url, headers=headers, params={"limit": 50})
                 if resp.status_code == 200:
                     data = resp.json()
@@ -406,22 +452,43 @@ class TwitchIRCClient:
                     if not bus:
                         return
 
-                    # "Историческими" помечаем только сообщения самой первой подгрузки
-                    # за время жизни клиента. При последующих реконнектах тот же запрос
-                    # используется для докачки live-сообщений, пришедших во время
-                    # разрыва соединения — их нужно обработать как обычные, а не
-                    # молча проглотить как "старые".
-                    is_history = not self._history_loaded_once
+                    # ВАЖНО: recent-messages.robotty.de при КАЖДОМ запросе отдаёт
+                    # последние ~50 сообщений канала целиком, а не только те, что
+                    # пришли за время разрыва соединения. Раньше это помечалось
+                    # историческим лишь при самой первой загрузке ("is_history =
+                    # not self._history_loaded_once"), а при всех последующих
+                    # реконнектах (обрывы IRC-сокета случаются часто — см. лог)
+                    # те же самые ~50 сообщений заново публиковались как "живые".
+                    # Из-за этого TTS и оверлей заново озвучивали/показывали весь
+                    # предыдущий чат при каждом реконнекте Twitch, пока приложение
+                    # не перезапускали. Дедуп по msg_id (общий с live-потоком из
+                    # PRIVMSG) гарантирует, что каждое сообщение попадёт в шину
+                    # событий только один раз, а флаг is_history=False проставляется
+                    # только для по-настоящему новых сообщений, не встречавшихся
+                    # раньше ни в истории, ни в live-потоке.
+                    first_load = not self._history_loaded_once
                     self._history_loaded_once = True
 
                     for raw_line in messages:
-                        msg = self._parse_irc_message(raw_line.strip(), channel_login, is_history=is_history)
-                        if msg:
-                            bus.emit("chat.message_received", msg.to_dict())
+                        msg = self._parse_irc_message(raw_line.strip(), channel_login, is_history=True)
+                        if not msg:
+                            continue
+
+                        msg_id = msg.id or raw_line.strip()
+                        if msg_id in self._processed_msg_ids:
+                            continue
+                        self._processed_msg_ids[msg_id] = True
+                        if len(self._processed_msg_ids) > self._max_processed_ids:
+                            self._processed_msg_ids.popitem(last=False)
+
+                        if not first_load:
+                            msg.is_history = False
+
+                        bus.emit("chat.message_received", msg.to_dict())
         except Exception as e:
             logger.debug(f"Twitch Chat: не удалось получить историю чата: {e!r}")
         finally:
             from app.core.service_container import container
             bus = container.get("event_bus")
             if bus:
-                bus.emit("chat.history_loaded", {"platform": "twitch"})
+                bus.emit("chat.history_loaded", {"platform": self.plugin.instance_id})

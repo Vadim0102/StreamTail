@@ -37,10 +37,16 @@ async def authenticate(client_id: str, client_secret: str) -> bool:
         return False
 
     if result.get("access_token"):
+        raw_expires = result.get("expires_in")
+        try:
+            expires_in = int(raw_expires) if raw_expires else 0
+        except Exception:
+            expires_in = 0
+
         set_token("livevk", {
             "access_token": result["access_token"],
             "refresh_token": "",
-            "expires_at": int(time.time()) + result["expires_in"] if result["expires_in"] else 0,
+            "expires_at": (int(time.time()) + expires_in) if expires_in > 0 else 0,
             "client_id": client_id,
             "client_secret": client_secret,
         })

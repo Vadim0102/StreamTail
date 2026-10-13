@@ -76,6 +76,8 @@ def _extract_kick_metadata(ch_data: dict) -> tuple[str, str, int, bool]:
 
 
 class KickPlugin(BasePlugin):
+    local_chat_echo_required = True
+
     def __init__(self, config=None):
         super().__init__(config)
         self.client_id = self.config.get("client_id", "").strip()
@@ -511,13 +513,13 @@ class KickPlugin(BasePlugin):
     async def send_chat_message(self, text: str, reply_parent_msg_id: str = None) -> bool:
         return await self.chat_client.send_message(text, reply_parent_msg_id=reply_parent_msg_id)
 
-    def register_sent_echo(self, echo_id: str):
+    def register_sent_echo(self, echo_id: str, text: str = ""):
         if self._last_real_id:
             from app.core.service_container import container
             bus = container.get("event_bus")
             if bus:
                 bus.emit("chat.message_id_updated", {
-                    "platform": "kick",
+                    "platform": self.instance_id,
                     "old_id": echo_id,
                     "new_id": self._last_real_id
                 })

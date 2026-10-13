@@ -19,6 +19,22 @@ async def get_chat_overlay(request: Request):
         return HTMLResponse(content="<h3>Ошибка загрузки оверлея</h3>")
 
 
+@router.get("/dock")
+async def get_obs_dock():
+    """Компактная панель управления для OBS Browser Dock."""
+    return FileResponse(static_dir / "dock.html")
+
+
+@router.get("/dock.css")
+async def get_dock_css():
+    return FileResponse(static_dir / "dock.css", media_type="text/css")
+
+
+@router.get("/dock.js")
+async def get_dock_js():
+    return FileResponse(static_dir / "dock.js", media_type="application/javascript")
+
+
 @router.get("/overlay.css")
 async def get_overlay_css():
     css_path = static_dir / "overlay.css"

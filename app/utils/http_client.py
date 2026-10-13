@@ -23,6 +23,10 @@ class HTTPClientManager:
     def get_proxy_settings(self, platform: str = None) -> str | None:
         config = db.get_setting("app_config") or {}
         if platform:
+            if platform.lower() == "tts":
+                tts_proxy = config.get("tts", {}).get("proxy_url", "").strip()
+                if tts_proxy:
+                    return tts_proxy
             plat_proxy = config.get("platforms", {}).get(platform.lower(), {}).get("proxy_url", "").strip()
             if plat_proxy:
                 return plat_proxy

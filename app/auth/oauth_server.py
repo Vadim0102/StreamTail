@@ -2,6 +2,19 @@ import asyncio
 from urllib.parse import urlparse, parse_qs
 from app.utils.logger import logger
 
+
+def _is_benign_proactor_close_race(context: dict) -> bool:
+    """Известная гонка asyncio ProactorEventLoop на Windows: если во время
+    server.close() в бэклоге ОС уже была принята ещё одна входящая TCP-сессия
+    (например, браузер параллельно открыл вторую соединение/favicon-запрос к
+    временному OAuth-серверу), _ProactorSocketTransport успевает начать
+    инициализацию уже после того, как Server._sockets обнулён — и падает с
+    `AssertionError: assert self._sockets is not None` внутри самого asyncio.
+    Это безобидно (сокет всё равно тут же закрывается) и не сигнализирует о
+    проблеме в нашем коде, но раньше засоряло логи полным ERROR-трейсбеком."""
+    exc = context.get("exception")
+    return isinstance(exc, AssertionError) and "_sockets is not None" in repr(exc)
+
 _SUCCESS_HTML = """
 <!DOCTYPE html><html><head><meta charset="utf-8">
 <style>body{font-family:sans-serif;background:#0e0e1a;color:#cdd6f4;
@@ -109,15 +122,35 @@ async def wait_for_oauth_code(port: int = 19234, timeout: int = 120) -> dict | N
     server = await asyncio.start_server(handle_connection, "127.0.0.1", port)
     logger.debug(f"Временный OAuth сервер запущен на порту {port}")
 
+    loop = asyncio.get_running_loop()
+    previous_handler = loop.get_exception_handler()
+
+    def _filtering_handler(loop, context):
+        if _is_benign_proactor_close_race(context):
+            return
+        if previous_handler:
+            previous_handler(loop, context)
+        else:
+            loop.default_exception_handler(context)
+
+    loop.set_exception_handler(_filtering_handler)
     try:
-        await asyncio.wait_for(event.wait(), timeout=timeout)
-    except asyncio.TimeoutError:
-        logger.warning("OAuth callback: Превышено время ожидания авторизации.")
-        return None
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            logger.warning("OAuth callback: Превышено время ожидания авторизации.")
+            return None
+        finally:
+            server.close()
+            # Небольшая пауза перед wait_closed() даёт шанс завершиться уже
+            # принятым ОС, но ещё не обработанным нами соединениям (например,
+            # повторному запросу браузера) до того, как отфильтрованный выше
+            # безобидный AssertionError вообще успеет случиться.
+            await asyncio.sleep(0.05)
+            await server.wait_closed()
+            logger.debug("Временный OAuth сервер успешно остановлен.")
     finally:
-        server.close()
-        await server.wait_closed()
-        logger.debug("Временный OAuth сервер успешно остановлен.")
+        loop.set_exception_handler(previous_handler)
 
     if result.get("error"):
         logger.warning(f"OAuth callback: ошибка платформы: {result['error']}")

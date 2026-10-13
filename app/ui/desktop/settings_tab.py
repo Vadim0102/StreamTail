@@ -1,14 +1,32 @@
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 import asyncio
+import copy
+import json
+import re
 import secrets
 import webbrowser
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from app.auth import twitch_auth, youtube_auth, vk_auth, goodgame_auth, kick_auth
 from app.auth.token_store import is_token_valid
 from app.utils import db, theme_manager, profile_manager
 from app.utils.logger import logger
 from app.ui.desktop.settings.instructions_dialog import InstructionsWindow
+
+
+TTS_PROVIDER_LABELS = {"edge": "Edge TTS", "google": "Google TTS"}
+TTS_VOICE_OPTIONS = {
+    "edge": [
+        "ru-RU-DmitryNeural (Русский, Мужской)",
+        "ru-RU-SvetlanaNeural (Русский, Женский)",
+        "ru-RU-ElnaraNeural (Русский, Женский)",
+        "en-US-GuyNeural (English, Male)",
+        "en-US-AriaNeural (English, Female)",
+        "en-US-JennyNeural (English, Female)",
+    ],
+    "google": ["ru", "en", "uk", "de", "fr", "es", "it", "pl", "tr", "ja", "zh-CN"],
+}
 
 
 class SettingsTab(ttk.Frame):
@@ -326,6 +344,13 @@ class SettingsTab(ttk.Frame):
 
         if hasattr(self, "overlay_token_var"):
             self.overlay_token_var.set(str(app_cfg.get("overlay_token", "")))
+        if hasattr(self, "overlay_hide_commands_var"):
+            overlay_cfg = config.get("overlay", {})
+            tts_cfg = config.get("tts", {})
+            self.overlay_hide_commands_var.set(overlay_cfg.get("hide_commands", False))
+            self.overlay_command_prefixes_var.set(
+                overlay_cfg.get("command_prefixes", tts_cfg.get("command_prefixes", "!./?$#"))
+            )
         if hasattr(self, "remote_overlay_url_var"):
             default_remote = "https://pub.cmdev.pw/StreamTail/overlay.html"
             self.remote_overlay_url_var.set(str(app_cfg.get("remote_overlay_url") or default_remote))
@@ -353,12 +378,20 @@ class SettingsTab(ttk.Frame):
                 self.announcement_template_text.insert("1.0", hooks_cfg.get("template") or default_tmpl)
 
         platforms_cfg = config.get("platforms", {})
+        self.platform_draft = copy.deepcopy(platforms_cfg)
+        self._render_platform_instances()
         for p_name, vars_dict in self.platform_entries.items():
             p_cfg = platforms_cfg.get(p_name, {})
-            vars_dict["enabled"].set(p_cfg.get("enabled", True))
-            for k, v in vars_dict.items():
-                if k != "enabled":
-                    v.set(str(p_cfg.get(k, "")))
+            if p_cfg:
+                vars_dict["enabled"].set(p_cfg.get("enabled", True))
+                for k, v in vars_dict.items():
+                    if k != "enabled":
+                        if isinstance(v, tk.Text):
+                            v.delete("1.0", tk.END)
+                            custom_config = {key: value for key, value in p_cfg.items() if key != "enabled"}
+                            v.insert("1.0", json.dumps(custom_config, ensure_ascii=False, indent=2))
+                        else:
+                            v.set(str(p_cfg.get(k, "")))
 
         for pid, vars_dict in self.auth_vars.items():
             p_cfg = platforms_cfg.get(pid, {})
@@ -373,7 +406,14 @@ class SettingsTab(ttk.Frame):
         tts_cfg = config.get("tts", {})
         if hasattr(self, "tts_enabled_var"):
             self.tts_enabled_var.set(tts_cfg.get("enabled", False))
+            provider = tts_cfg.get("provider", "edge")
+            self.tts_provider_var.set(TTS_PROVIDER_LABELS.get(provider, TTS_PROVIDER_LABELS["edge"]))
+            self._update_tts_voice_options()
+            voice_name = tts_cfg.get("voice", "ru-RU-DmitryNeural")
+            selected_voice = self._match_tts_voice(voice_name, provider)
+            self.tts_voice_var.set(selected_voice)
             self.tts_device_var.set(tts_cfg.get("audio_device", "По умолчанию"))
+            self.tts_proxy_var.set(tts_cfg.get("proxy_url", ""))
             self.tts_rate_var.set(tts_cfg.get("rate", "+0%"))
             self.tts_vol_var.set(tts_cfg.get("volume", "+0%"))
             self.tts_read_author_var.set(tts_cfg.get("read_author", True))
@@ -382,14 +422,13 @@ class SettingsTab(ttk.Frame):
             self.tts_max_q_var.set(str(tts_cfg.get("max_queue", 10)))
             self.tts_skip_bots_var.set(tts_cfg.get("skip_bots", True))
             self.tts_skip_commands_var.set(tts_cfg.get("skip_commands", True))
+            self.tts_command_prefixes_var.set(tts_cfg.get("command_prefixes", "!./?$#"))
             self.tts_skip_dups_var.set(tts_cfg.get("skip_duplicates", True))
             self.tts_dup_cd_var.set(str(tts_cfg.get("duplicate_cooldown", 15)))
             self.tts_blacklist_var.set(tts_cfg.get("blacklisted_users", "Nightbot, StreamElements, Moobot"))
             self.tts_regex_var.set(tts_cfg.get("regex_filter", ""))
 
-            p_tts = tts_cfg.get("platforms", {})
-            for p_name, var in getattr(self, "tts_plat_vars", {}).items():
-                var.set(p_tts.get(p_name, True))
+            self._build_tts_platform_controls(self.tts_platform_frame, tts_cfg)
 
         self.update_auth_statuses()
 
@@ -466,62 +505,241 @@ class SettingsTab(ttk.Frame):
         self._build_profile_management_ui(parent)
 
         self.platform_entries = {}
-        platforms_config = self.app_core.config.get("platforms", {})
+        self.platform_draft = copy.deepcopy(self.app_core.config.get("platforms", {}))
+        add_row = ttk.Frame(parent)
+        add_row.pack(fill="x", pady=(8, 4))
+        ttk.Label(
+            add_row,
+            text="Добавить подключение (авторизация общая для платформы):",
+        ).pack(side="left")
+        self.add_platform_var = tk.StringVar(master=self, value="twitch")
+        self.add_platform_combo = ttk.Combobox(
+            add_row,
+            textvariable=self.add_platform_var,
+            values=["twitch", "youtube", "livevk", "kick", "rutube", "goodgame", "custom"],
+            state="readonly",
+            width=14,
+        )
+        self.add_platform_combo.pack(side="left", padx=6)
+        ttk.Button(add_row, text="➕ Добавить", command=self._add_platform_instance).pack(side="left")
+        self.platform_instances_frame = ttk.Frame(parent)
+        self.platform_instances_frame.pack(fill="x", pady=4)
+        self._render_platform_instances()
 
-        for plat_name in ["twitch", "youtube", "livevk", "kick", "rutube", "goodgame"]:
-            plat_cfg = platforms_config.get(plat_name, {})
+    def _remove_platform_instance(self, instance_id: str) -> None:
+        if not messagebox.askyesno("Удалить подключение", f"Удалить подключение «{instance_id}»?"):
+            return
+        if not self._capture_platform_entries():
+            return
+        platform_type = self._platform_type(instance_id)
+        remaining = [
+            name for name in self.platform_draft
+            if name != instance_id and self._platform_type(name) == platform_type
+        ]
+        if instance_id == platform_type and remaining:
+            shared_keys = ("client_id", "client_secret", "token")
+            target = self.platform_draft[remaining[0]]
+            for key in shared_keys:
+                if self.platform_draft[instance_id].get(key) and not target.get(key):
+                    target[key] = self.platform_draft[instance_id][key]
+        del self.platform_draft[instance_id]
+        self._render_platform_instances()
 
-            p_frame = ttk.LabelFrame(parent, padding=10)
+    @staticmethod
+    def _platform_type(instance_id):
+        return str(instance_id).lower().split("__", 1)[0]
+
+    def _add_platform_instance(self):
+        if not self._capture_platform_entries():
+            return
+        platform_type = self.add_platform_var.get()
+        if platform_type == "custom":
+            display_name = simpledialog.askstring("Своя платформа", "Название подключения:")
+            if not display_name or not display_name.strip():
+                return
+            slug = re.sub(r"[^a-z0-9]+", "-", display_name.strip().lower()).strip("-") or "platform"
+            instance_id = f"custom__{slug}"
+            suffix = 2
+            while instance_id in self.platform_draft:
+                instance_id = f"custom__{slug}-{suffix}"
+                suffix += 1
+            self.platform_draft[instance_id] = {
+                "enabled": True,
+                "name": display_name.strip(),
+                "color": "#89b4fa",
+                "channel": "",
+                "status_url": "",
+                "status_method": "GET",
+                "status_headers": {},
+                "status_live_path": "is_live",
+                "status_title_path": "title",
+                "status_game_path": "game",
+                "status_viewers_path": "viewers",
+                "chat_mode": "none",
+                "chat_url": "",
+                "chat_method": "GET",
+                "chat_headers": {},
+                "chat_subscribe": {},
+                "chat_messages_path": "",
+                "chat_id_path": "id",
+                "chat_author_path": "author",
+                "chat_text_path": "text",
+                "chat_timestamp_path": "timestamp",
+                "poll_interval": 5,
+                "send_url": "",
+                "send_method": "POST",
+                "send_headers": {},
+                "send_body": {"text": "{text}"},
+            }
+            self._render_platform_instances()
+            return
+        existing = [
+            key for key in self.platform_draft
+            if self._platform_type(key) == platform_type
+        ]
+        instance_id = platform_type
+        suffix = 2
+        while instance_id in self.platform_draft:
+            instance_id = f"{platform_type}__{suffix}"
+            suffix += 1
+
+        new_config = {"enabled": True}
+        if platform_type in ("twitch", "goodgame", "kick"):
+            new_config["channel"] = ""
+        elif platform_type == "youtube":
+            new_config.update({"channel": "", "broadcast_id": ""})
+        elif platform_type == "livevk":
+            new_config["owner_id"] = ""
+        elif platform_type == "rutube":
+            new_config.update({"channel_id": "", "broadcast_id": ""})
+        self.platform_draft[instance_id] = new_config
+        self._render_platform_instances()
+
+    def _capture_platform_entries(self) -> bool:
+        for instance_id, vars_dict in self.platform_entries.items():
+            platform_cfg = self.platform_draft.setdefault(instance_id, {})
+            for key, var in vars_dict.items():
+                if isinstance(var, tk.Text):
+                    try:
+                        custom_config = json.loads(var.get("1.0", tk.END))
+                    except json.JSONDecodeError as exc:
+                        messagebox.showerror("Своя платформа", f"Некорректный JSON в {instance_id}: {exc}")
+                        return False
+                    if not isinstance(custom_config, dict):
+                        messagebox.showerror(
+                            "Своя платформа",
+                            f"Настройки {instance_id} должны быть JSON-объектом.",
+                        )
+                        return False
+                    enabled = platform_cfg.get("enabled", True)
+                    platform_cfg.clear()
+                    platform_cfg.update(custom_config)
+                    platform_cfg["enabled"] = enabled
+                else:
+                    platform_cfg[key] = var.get()
+        return True
+
+    def _render_platform_instances(self):
+        if not hasattr(self, "platform_instances_frame"):
+            return
+        for child in self.platform_instances_frame.winfo_children():
+            child.destroy()
+        self.platform_entries = {}
+
+        field_labels = {
+            "twitch": [("channel", "Имя канала:")],
+            "youtube": [
+                ("channel", "Имя YouTube-канала или @handle:"),
+                ("broadcast_id", "ID выбранного видео/стрима (если нужно):"),
+            ],
+            "goodgame": [("channel", "Имя канала:")],
+            "kick": [("channel", "Имя канала:")],
+            "livevk": [("owner_id", "Имя канала или Owner ID:")],
+            "rutube": [
+                ("channel_id", "Имя канала или ID:"),
+                ("broadcast_id", "ID трансляции (если нужно):"),
+            ],
+        }
+
+        counts = {}
+        for instance_id, plat_cfg in self.platform_draft.items():
+            platform_type = self._platform_type(instance_id)
+            if platform_type == "custom":
+                label = str(plat_cfg.get("name") or instance_id)
+                p_frame = ttk.LabelFrame(
+                    self.platform_instances_frame,
+                    text=f" {label} (Custom API) ",
+                    padding=10,
+                )
+                p_frame.pack(fill="x", pady=5)
+                enabled_var = tk.BooleanVar(master=self, value=plat_cfg.get("enabled", True))
+                ttk.Checkbutton(
+                    p_frame,
+                    text="Подключение включено",
+                    variable=enabled_var,
+                ).pack(anchor="w")
+                ttk.Button(
+                    p_frame,
+                    text="Удалить подключение",
+                    command=lambda name=instance_id: self._remove_platform_instance(name),
+                ).pack(anchor="e")
+                ttk.Label(
+                    p_frame,
+                    text="JSON: status_url/status_headers, chat_mode (none, polling, websocket), send_url/send_body. "
+                         "Пути к данным задаются через точку, например data.messages.",
+                    wraplength=700,
+                ).pack(anchor="w", pady=(3, 5))
+                colors = theme_manager.get_theme_colors()
+                config_text = tk.Text(
+                    p_frame,
+                    height=16,
+                    wrap="none",
+                    font=("Consolas", 9),
+                    background=colors["field_bg"],
+                    foreground=colors["fg"],
+                    selectbackground=colors["select_bg"],
+                )
+                custom_config = {key: value for key, value in plat_cfg.items() if key != "enabled"}
+                config_text.insert("1.0", json.dumps(custom_config, ensure_ascii=False, indent=2))
+                config_text.pack(fill="x", expand=True, pady=(0, 4))
+                self.platform_entries[instance_id] = {
+                    "enabled": enabled_var,
+                    "custom_config_json": config_text,
+                }
+                continue
+            if platform_type not in field_labels:
+                continue
+            counts[platform_type] = counts.get(platform_type, 0) + 1
+            label = platform_type.upper()
+            if counts[platform_type] > 1:
+                label += f" — подключение {counts[platform_type]}"
+
+            p_frame = ttk.LabelFrame(self.platform_instances_frame, text=f" {label} ", padding=10)
             p_frame.pack(fill="x", pady=5)
-
-            plugin = self.app_core.plugin_manager.get(plat_name)
-            p_photo = plugin.get_icon_photo() if (plugin and hasattr(plugin, "get_icon_photo")) else None
-
-            header_row = ttk.Frame(p_frame)
-            header_row.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
-
-            if p_photo:
-                lbl_img = ttk.Label(header_row, image=p_photo)
-                lbl_img.image = p_photo
-                lbl_img.pack(side="left", padx=(0, 6))
-
-            lbl_txt = ttk.Label(header_row, text=plat_name.upper(), font=("Segoe UI", 11, "bold"))
-            lbl_txt.pack(side="left")
-
             enabled_var = tk.BooleanVar(master=self, value=plat_cfg.get("enabled", True))
-            ttk.Checkbutton(p_frame, text="Платформа включена", variable=enabled_var).grid(
-                row=1, column=0, columnspan=2, sticky="w", pady=(0, 5)
+            ttk.Checkbutton(p_frame, text="Подключение включено", variable=enabled_var).grid(
+                row=0, column=0, columnspan=2, sticky="w", pady=(0, 5)
             )
-
-            self.platform_entries[plat_name] = {"enabled": enabled_var}
-
-            fields = []
-
-            if plat_name == "twitch":
-                fields.append(("channel", "Имя канала или Ссылка (Username/URL):"))
-            elif plat_name == "youtube":
-                fields.append(("broadcast_id", "ID или Ссылка на стрим / канал (URL/Handle):"))
-            elif plat_name in ["goodgame", "kick"]:
-                fields.append(("channel", "Имя канала или Ссылка (Slug/URL):"))
-            elif plat_name == "livevk":
-                fields.append(("owner_id", "Owner ID или Ссылка на канал (URL/ID):"))
-            elif plat_name == "rutube":
-                fields.append(("channel_id", "ID Канала или Ссылка на канал/стрим:"))
-                fields.append(("broadcast_id", "ID или Ссылка трансляции (опционально):"))
-
-            fields.append(("proxy_url", "Индивидуальный прокси (SOCKS5/HTTP):"))
-
-            row = 2
-            for key, label_text in fields:
+            ttk.Button(
+                p_frame,
+                text="Удалить подключение",
+                command=lambda name=instance_id: self._remove_platform_instance(name),
+            ).grid(row=0, column=2, sticky="e", padx=5, pady=(0, 5))
+            self.platform_entries[instance_id] = {"enabled": enabled_var}
+            row = 1
+            for key, label_text in field_labels[platform_type] + [
+                ("display_name", "Короткое имя подключения (необязательно):"),
+                ("brand_color", "Цвет подключения (#RRGGBB):"),
+                ("proxy_url", "Индивидуальный прокси (SOCKS5/HTTP):"),
+            ]:
                 ttk.Label(p_frame, text=label_text).grid(row=row, column=0, sticky="w", pady=2)
-
                 var = tk.StringVar(master=self, value=str(plat_cfg.get(key, "")))
-                entry = ttk.Entry(p_frame, textvariable=var, width=45)
-                entry.grid(row=row, column=1, sticky="ew", padx=5, pady=2)
-                self.platform_entries[plat_name][key] = var
-
-                p_frame.columnconfigure(1, weight=1)
+                ttk.Entry(p_frame, textvariable=var, width=45).grid(
+                    row=row, column=1, sticky="ew", padx=5, pady=2
+                )
+                self.platform_entries[instance_id][key] = var
                 row += 1
+            p_frame.columnconfigure(1, weight=1)
 
     def _toggle_ds_visibility(self):
         """Переключает скрытие/показ Discord Webhook URL."""
@@ -703,7 +921,7 @@ class SettingsTab(ttk.Frame):
     def _build_tts_settings(self, parent):
         tts_cfg = self.app_core.config.get("tts", {})
 
-        frame = ttk.LabelFrame(parent, text=" Настройки озвучки сообщений (Microsoft Edge TTS) ", padding=15)
+        frame = ttk.LabelFrame(parent, text=" Настройки озвучки сообщений ", padding=15)
         frame.pack(fill="x", pady=5)
 
         self.tts_enabled_var = tk.BooleanVar(master=self, value=tts_cfg.get("enabled", False))
@@ -716,7 +934,22 @@ class SettingsTab(ttk.Frame):
         voice_frame = ttk.Frame(frame)
         voice_frame.pack(fill="x", pady=4)
 
-        ttk.Label(voice_frame, text="Устройство вывода звука:").grid(row=0, column=0, sticky="w", pady=2)
+        ttk.Label(voice_frame, text="Движок озвучки:").grid(row=0, column=0, sticky="w", pady=2)
+        self.tts_provider_var = tk.StringVar(
+            master=self,
+            value=TTS_PROVIDER_LABELS.get(tts_cfg.get("provider", "edge"), TTS_PROVIDER_LABELS["edge"]),
+        )
+        self.combo_tts_provider = ttk.Combobox(
+            voice_frame,
+            textvariable=self.tts_provider_var,
+            values=list(TTS_PROVIDER_LABELS.values()),
+            state="readonly",
+            width=38,
+        )
+        self.combo_tts_provider.grid(row=0, column=1, sticky="ew", padx=(10, 2), pady=2)
+        self.combo_tts_provider.bind("<<ComboboxSelected>>", lambda _event: self._update_tts_voice_options())
+
+        ttk.Label(voice_frame, text="Устройство вывода звука:").grid(row=1, column=0, sticky="w", pady=2)
 
         from app.services.tts_service import get_output_audio_devices
         dev_objects = get_output_audio_devices()
@@ -734,43 +967,47 @@ class SettingsTab(ttk.Frame):
             state="readonly",
             width=38
         )
-        self.combo_tts_device.grid(row=0, column=1, sticky="ew", padx=(10, 2), pady=2)
+        self.combo_tts_device.grid(row=1, column=1, sticky="ew", padx=(10, 2), pady=2)
 
         def refresh_devs():
             d_objs = get_output_audio_devices()
             d_names = ["По умолчанию"] + [d["name"] for d in d_objs]
             self.combo_tts_device['values'] = d_names
 
-        ttk.Button(voice_frame, text="🔄", command=refresh_devs, width=3).grid(row=0, column=2, padx=(2, 0))
+        ttk.Button(voice_frame, text="🔄", command=refresh_devs, width=3).grid(row=1, column=2, padx=(2, 0))
 
-        ttk.Label(voice_frame, text="Голос диктора:").grid(row=1, column=0, sticky="w", pady=2)
+        ttk.Label(voice_frame, text="HTTP(S)-прокси для TTS:").grid(row=5, column=0, sticky="w", pady=2)
+        self.tts_proxy_var = tk.StringVar(master=self, value=tts_cfg.get("proxy_url", ""))
+        ttk.Entry(voice_frame, textvariable=self.tts_proxy_var).grid(
+            row=5, column=1, columnspan=2, sticky="ew", padx=(10, 2), pady=2
+        )
+        ttk.Label(
+            voice_frame,
+            text="Google TTS использует язык и системный прокси; скорость и громкость доступны в Edge TTS. SOCKS5 для Edge не поддерживается.",
+            foreground="#888888",
+        ).grid(row=6, column=1, columnspan=2, sticky="w", padx=(10, 2))
 
-        voices_list = [
-            "ru-RU-DmitryNeural (Русский, Мужской)",
-            "ru-RU-SvetlanaNeural (Русский, Женский)",
-            "ru-RU-ElnaraNeural (Русский, Женский)",
-            "en-US-GuyNeural (English, Male)",
-            "en-US-AriaNeural (English, Female)",
-            "en-US-JennyNeural (English, Female)"
-        ]
+        ttk.Label(voice_frame, text="Голос / язык:").grid(row=2, column=0, sticky="w", pady=2)
 
-        current_voice = tts_cfg.get("voice", "ru-RU-DmitryNeural")
-        matched_voice = voices_list[0]
-        for v in voices_list:
-            if v.startswith(current_voice):
-                matched_voice = v
-                break
+        current_provider = tts_cfg.get("provider", "edge")
+        voices_list = TTS_VOICE_OPTIONS.get(current_provider, TTS_VOICE_OPTIONS["edge"])
+        current_voice = tts_cfg.get(
+            "voice",
+            "ru-RU-DmitryNeural" if current_provider == "edge" else "ru",
+        )
+        matched_voice = self._match_tts_voice(current_voice, current_provider)
 
         self.tts_voice_var = tk.StringVar(master=self, value=matched_voice)
+        self.tts_voice_options = voices_list
         self.combo_tts_voice = ttk.Combobox(
             voice_frame,
             textvariable=self.tts_voice_var,
             values=voices_list,
             width=38
         )
-        self.combo_tts_voice.grid(row=1, column=1, sticky="ew", padx=(10, 2), pady=2)
+        self.combo_tts_voice.grid(row=2, column=1, sticky="ew", padx=(10, 2), pady=2)
 
-        ttk.Label(voice_frame, text="Скорость речи:").grid(row=2, column=0, sticky="w", pady=2)
+        ttk.Label(voice_frame, text="Скорость речи:").grid(row=3, column=0, sticky="w", pady=2)
         self.tts_rate_var = tk.StringVar(master=self, value=tts_cfg.get("rate", "+0%"))
         combo_rate = ttk.Combobox(
             voice_frame,
@@ -779,9 +1016,9 @@ class SettingsTab(ttk.Frame):
             state="readonly",
             width=15
         )
-        combo_rate.grid(row=2, column=1, sticky="w", padx=(10, 2), pady=2)
+        combo_rate.grid(row=3, column=1, sticky="w", padx=(10, 2), pady=2)
 
-        ttk.Label(voice_frame, text="Громкость:").grid(row=3, column=0, sticky="w", pady=2)
+        ttk.Label(voice_frame, text="Громкость:").grid(row=4, column=0, sticky="w", pady=2)
         self.tts_vol_var = tk.StringVar(master=self, value=tts_cfg.get("volume", "+0%"))
         combo_vol = ttk.Combobox(
             voice_frame,
@@ -790,7 +1027,7 @@ class SettingsTab(ttk.Frame):
             state="readonly",
             width=15
         )
-        combo_vol.grid(row=3, column=1, sticky="w", padx=(10, 2), pady=2)
+        combo_vol.grid(row=4, column=1, sticky="w", padx=(10, 2), pady=2)
 
         voice_frame.columnconfigure(1, weight=1)
 
@@ -837,6 +1074,14 @@ class SettingsTab(ttk.Frame):
             text="Пропускать команды чата (начинаются с ! и /)",
             variable=self.tts_skip_commands_var
         ).pack(anchor="w", pady=2)
+        command_prefix_row = ttk.Frame(filters_frame)
+        command_prefix_row.pack(fill="x", pady=3)
+        ttk.Label(command_prefix_row, text="Префиксы команд (например, !./?$#):").pack(side="left")
+        self.tts_command_prefixes_var = tk.StringVar(
+            master=self,
+            value=tts_cfg.get("command_prefixes", "!./?$#"),
+        )
+        ttk.Entry(command_prefix_row, textvariable=self.tts_command_prefixes_var, width=24).pack(side="left", padx=8)
 
         self.tts_skip_dups_var = tk.BooleanVar(master=self, value=tts_cfg.get("skip_duplicates", True))
         dup_row = ttk.Frame(filters_frame)
@@ -901,21 +1146,8 @@ class SettingsTab(ttk.Frame):
 
         filter_frame = ttk.LabelFrame(parent, text=" Фильтр платформ для озвучки ", padding=15)
         filter_frame.pack(fill="x", pady=5)
-
-        plat_cfg = tts_cfg.get("platforms", {})
-        self.tts_plat_vars = {}
-
-        for p_name, p_label in [
-            ("twitch", "Twitch"),
-            ("youtube", "YouTube"),
-            ("kick", "Kick"),
-            ("livevk", "VK Live"),
-            ("goodgame", "GoodGame"),
-            ("rutube", "RUTUBE")
-        ]:
-            var = tk.BooleanVar(master=self, value=plat_cfg.get(p_name, True))
-            self.tts_plat_vars[p_name] = var
-            ttk.Checkbutton(filter_frame, text=p_label, variable=var).pack(anchor="w", pady=2)
+        self.tts_platform_frame = filter_frame
+        self._build_tts_platform_controls(filter_frame, tts_cfg)
 
         btn_row = ttk.Frame(parent)
         btn_row.pack(fill="x", pady=15)
@@ -926,6 +1158,97 @@ class SettingsTab(ttk.Frame):
         btn_clear_q = ttk.Button(btn_row, text="⏹ Очистить очередь", command=self.on_clear_tts_queue)
         btn_clear_q.pack(side="right", fill="x", expand=True, padx=(5, 0))
 
+    def _build_tts_platform_controls(self, parent, tts_cfg):
+        for child in parent.winfo_children():
+            child.destroy()
+
+        self.tts_plat_vars = {}
+        self.tts_platform_provider_vars = {}
+        self.tts_platform_voice_vars = {}
+        enabled_cfg = tts_cfg.get("platforms", {})
+        provider_cfg = tts_cfg.get("platform_providers", {})
+        voice_cfg = tts_cfg.get("platform_voices", {})
+        default_voice = tts_cfg.get("voice", "ru-RU-DmitryNeural")
+        default_provider = tts_cfg.get("provider", "edge")
+        plugins = self.app_core.plugin_manager.all()
+        if not plugins:
+            ttk.Label(parent, text="Нет добавленных подключений.").pack(anchor="w", pady=2)
+            return
+
+        for name, plugin in plugins.items():
+            platform_type = name.lower().split("__", 1)[0]
+            enabled = enabled_cfg.get(name, enabled_cfg.get(platform_type, True))
+            provider = provider_cfg.get(name, provider_cfg.get(platform_type, default_provider))
+            voice = voice_cfg.get(name, voice_cfg.get(platform_type, default_voice))
+            if provider == "google" and voice == default_voice:
+                voice = "ru"
+            channel = (
+                getattr(plugin, "channel_slug", "")
+                or getattr(plugin, "owner_id", "")
+                or ""
+            )
+            label = getattr(plugin, "display_name", name)
+            if channel:
+                label = f"{label} — {channel}"
+
+            row = ttk.Frame(parent)
+            row.pack(fill="x", pady=2)
+            enabled_var = tk.BooleanVar(master=self, value=enabled)
+            self.tts_plat_vars[name] = enabled_var
+            ttk.Checkbutton(row, text=label, variable=enabled_var).pack(side="left", anchor="w")
+
+            provider_var = tk.StringVar(
+                master=self,
+                value=TTS_PROVIDER_LABELS.get(provider, TTS_PROVIDER_LABELS["edge"]),
+            )
+            self.tts_platform_provider_vars[name] = provider_var
+            voice_var = tk.StringVar(master=self, value=voice)
+            self.tts_platform_voice_vars[name] = voice_var
+            voice_combo = ttk.Combobox(
+                row,
+                textvariable=voice_var,
+                values=TTS_VOICE_OPTIONS.get(provider, TTS_VOICE_OPTIONS["edge"]),
+                width=26,
+            )
+            provider_combo = ttk.Combobox(
+                row,
+                textvariable=provider_var,
+                values=list(TTS_PROVIDER_LABELS.values()),
+                state="readonly",
+                width=12,
+            )
+
+            def update_platform_voice_options(_event=None, provider_var=provider_var, voice_var=voice_var, voice_combo=voice_combo):
+                selected_provider = self._tts_provider_id(provider_var.get())
+                choices = TTS_VOICE_OPTIONS[selected_provider]
+                current_voice = voice_var.get()
+                if current_voice not in choices:
+                    voice_var.set("ru" if selected_provider == "google" else choices[0])
+                voice_combo.configure(values=choices)
+
+            provider_combo.bind("<<ComboboxSelected>>", update_platform_voice_options)
+            provider_combo.pack(side="right")
+            voice_combo.pack(side="right", fill="x", expand=True, padx=(10, 6))
+
+    @staticmethod
+    def _tts_provider_id(label):
+        return next((provider for provider, name in TTS_PROVIDER_LABELS.items() if name == label), "edge")
+
+    @staticmethod
+    def _match_tts_voice(voice, provider):
+        options = TTS_VOICE_OPTIONS.get(provider, TTS_VOICE_OPTIONS["edge"])
+        if provider == "google":
+            return voice if voice in options else "ru"
+        return next((option for option in options if option.startswith(voice)), voice)
+
+    def _update_tts_voice_options(self):
+        provider = self._tts_provider_id(self.tts_provider_var.get())
+        voices = TTS_VOICE_OPTIONS[provider]
+        current_voice = self.tts_voice_var.get()
+        if not any(option.startswith(current_voice) for option in voices):
+            self.tts_voice_var.set("ru" if provider == "google" else voices[0])
+        self.combo_tts_voice.configure(values=voices)
+
     def on_test_tts(self):
         try:
             max_len = int(self.tts_max_len_var.get().strip())
@@ -935,15 +1258,18 @@ class SettingsTab(ttk.Frame):
 
         test_cfg = {
             "enabled": True,
+            "provider": self._tts_provider_id(self.tts_provider_var.get()),
             "voice": self.tts_voice_var.get().split(" ")[0],
             "rate": self.tts_rate_var.get(),
             "volume": self.tts_vol_var.get(),
             "audio_device": self.tts_device_var.get(),
+            "proxy_url": self.tts_proxy_var.get().strip(),
             "read_author": self.tts_read_author_var.get(),
             "template": self.tts_template_var.get(),
             "max_length": max_len,
             "skip_bots": self.tts_skip_bots_var.get(),
             "skip_commands": self.tts_skip_commands_var.get(),
+            "command_prefixes": self.tts_command_prefixes_var.get().strip() or "!./?$#",
             "skip_duplicates": self.tts_skip_dups_var.get(),
             "duplicate_cooldown": dup_cd,
             "blacklisted_users": self.tts_blacklist_var.get().strip(),
@@ -979,16 +1305,31 @@ class SettingsTab(ttk.Frame):
         else:
             local_url = "http://127.0.0.1:8000/chat"
 
-        # 2. Удаленная ссылка (облачный статический HTML хост)
-        sep = "&" if "?" in remote_base else "?"
+        # 2. Публичная страница (статический HTML хост)
         ws_url = "ws://127.0.0.1:8000/api/chat/ws"
-        if token:
-            remote_url = f"{remote_base}{sep}ws={ws_url}&token={token}"
-        else:
-            remote_url = f"{remote_base}{sep}ws={ws_url}"
+        def with_connection_params(page_url: str) -> str:
+            parts = urlsplit(page_url)
+            query = dict(parse_qsl(parts.query, keep_blank_values=True))
+            query["ws"] = ws_url
+            if token:
+                query["token"] = token
+            else:
+                query.pop("token", None)
+            return urlunsplit(parts._replace(query=urlencode(query)))
+
+        remote_url = with_connection_params(remote_base)
+        remote_parts = urlsplit(remote_base)
+        dashboard_path = remote_parts.path.rsplit("/", 1)[0] + "/dashboard.html"
+        dashboard_url = with_connection_params(urlunsplit(remote_parts._replace(path=dashboard_path)))
+        dock_path = remote_parts.path.rsplit("/", 1)[0] + "/dock.html"
+        dock_url = with_connection_params(urlunsplit(remote_parts._replace(path=dock_path)))
 
         self.local_link_var.set(local_url)
         self.remote_link_var.set(remote_url)
+        if hasattr(self, "dashboard_link_var"):
+            self.dashboard_link_var.set(dashboard_url)
+        if hasattr(self, "dock_link_var"):
+            self.dock_link_var.set(dock_url)
 
     def _generate_overlay_token(self):
         """Генерирует длинный криптографически стойкий 64-символьный токен."""
@@ -1008,6 +1349,10 @@ class SettingsTab(ttk.Frame):
             self.entry_local_link.config(show=show_char)
         if hasattr(self, "entry_remote_link") and self.entry_remote_link.winfo_exists():
             self.entry_remote_link.config(show=show_char)
+        if hasattr(self, "entry_dock_link") and self.entry_dock_link.winfo_exists():
+            self.entry_dock_link.config(show=show_char)
+        if hasattr(self, "entry_dashboard_link") and self.entry_dashboard_link.winfo_exists():
+            self.entry_dashboard_link.config(show=show_char)
 
     def _copy_to_clipboard(self, text: str, label_name: str = "Ссылка"):
         if not text:
@@ -1015,6 +1360,14 @@ class SettingsTab(ttk.Frame):
         self.clipboard_clear()
         self.clipboard_append(text)
         messagebox.showinfo("Буфер обмена", f"{label_name} скопирована в буфер обмена!")
+
+    def _copy_tts_filter_to_overlay(self):
+        self.overlay_command_prefixes_var.set(self.tts_command_prefixes_var.get())
+        self.overlay_hide_commands_var.set(self.tts_skip_commands_var.get())
+
+    def _copy_overlay_filter_to_tts(self):
+        self.tts_command_prefixes_var.set(self.overlay_command_prefixes_var.get())
+        self.tts_skip_commands_var.set(self.overlay_hide_commands_var.get())
 
     def _build_chat_settings(self, parent):
         app_cfg = self.app_core.config.get("app", {})
@@ -1026,7 +1379,7 @@ class SettingsTab(ttk.Frame):
 
         ttk.Label(
             overlay_frame,
-            text="Настройки подключения прозрачного оверлея чата в Источник 'Браузер' (Browser Source):",
+            text="Публичные страницы OBS. Для размещения на pub.cmdev.pw скопируйте overlay.html, overlay.css, overlay.js, dock.html, dock.css и dock.js из app/ui/web/static. Для подключения к чату StreamTail должен быть запущен:",
             font=("Segoe UI", 9, "bold")
         ).pack(anchor="w", pady=(0, 8))
 
@@ -1130,10 +1483,98 @@ class SettingsTab(ttk.Frame):
             command=lambda: webbrowser.open(self.remote_link_var.get())
         ).pack(side="left", padx=2)
 
+        dashboard_row = ttk.Frame(links_box)
+        dashboard_row.pack(fill="x", pady=4)
+        ttk.Label(dashboard_row, text="📊 Публичный дашборд:", width=34, anchor="w").pack(side="left")
+        self.dashboard_link_var = tk.StringVar(master=self)
+        self.entry_dashboard_link = ttk.Entry(
+            dashboard_row,
+            textvariable=self.dashboard_link_var,
+            state="readonly",
+            width=38,
+            show="•"
+        )
+        self.entry_dashboard_link.pack(side="left", fill="x", expand=True, padx=6)
+        ttk.Button(
+            dashboard_row,
+            text="📋 Копировать",
+            command=lambda: self._copy_to_clipboard(self.dashboard_link_var.get(), "Публичная ссылка дашборда")
+        ).pack(side="left", padx=2)
+        ttk.Button(
+            dashboard_row,
+            text="🔗 Открыть",
+            command=lambda: webbrowser.open(self.dashboard_link_var.get())
+        ).pack(side="left", padx=2)
+
+        dock_row = ttk.Frame(links_box)
+        dock_row.pack(fill="x", pady=4)
+        ttk.Label(dock_row, text="🧩 Публичный OBS Dock:", width=34, anchor="w").pack(side="left")
+        self.dock_link_var = tk.StringVar(master=self)
+        self.entry_dock_link = ttk.Entry(
+            dock_row,
+            textvariable=self.dock_link_var,
+            state="readonly",
+            width=38,
+            show="•"
+        )
+        self.entry_dock_link.pack(side="left", fill="x", expand=True, padx=6)
+        ttk.Button(
+            dock_row,
+            text="📋 Копировать",
+            command=lambda: self._copy_to_clipboard(self.dock_link_var.get(), "Публичная ссылка OBS Dock")
+        ).pack(side="left", padx=2)
+        ttk.Button(
+            dock_row,
+            text="🔗 Открыть",
+            command=lambda: webbrowser.open(self.dock_link_var.get())
+        ).pack(side="left", padx=2)
+
         # Слушатели для динамического обновления ссылок
         self.overlay_token_var.trace_add("write", self._update_overlay_links)
         self.remote_overlay_url_var.trace_add("write", self._update_overlay_links)
         self._update_overlay_links()
+
+        overlay_filter_frame = ttk.LabelFrame(
+            parent,
+            text=" Фильтр команд в оверлее ",
+            padding=12,
+        )
+        overlay_filter_frame.pack(fill="x", pady=5)
+        overlay_cfg = self.app_core.config.get("overlay", {})
+        self.overlay_hide_commands_var = tk.BooleanVar(
+            master=self,
+            value=overlay_cfg.get("hide_commands", False),
+        )
+        ttk.Checkbutton(
+            overlay_filter_frame,
+            text="Скрывать команды чата в оверлее",
+            variable=self.overlay_hide_commands_var,
+        ).pack(anchor="w", pady=2)
+        overlay_prefix_row = ttk.Frame(overlay_filter_frame)
+        overlay_prefix_row.pack(fill="x", pady=3)
+        ttk.Label(overlay_prefix_row, text="Префиксы:").pack(side="left")
+        self.overlay_command_prefixes_var = tk.StringVar(
+            master=self,
+            value=overlay_cfg.get(
+                "command_prefixes",
+                self.app_core.config.get("tts", {}).get("command_prefixes", "!./?$#"),
+            ),
+        )
+        ttk.Entry(overlay_prefix_row, textvariable=self.overlay_command_prefixes_var, width=24).pack(
+            side="left", padx=8
+        )
+        copy_row = ttk.Frame(overlay_filter_frame)
+        copy_row.pack(fill="x", pady=3)
+        ttk.Button(
+            copy_row,
+            text="Скопировать фильтр из TTS",
+            command=self._copy_tts_filter_to_overlay,
+        ).pack(side="left")
+        ttk.Button(
+            copy_row,
+            text="Скопировать фильтр в TTS",
+            command=self._copy_overlay_filter_to_tts,
+        ).pack(side="left", padx=6)
 
         # ── Информационный блок о возможностях чата ──
         frame = ttk.LabelFrame(parent, text=" Возможности Мультичата ", padding=15)
@@ -1249,6 +1690,7 @@ class SettingsTab(ttk.Frame):
 
             old_config = self.app_core.config
             new_config = dict(old_config)
+            new_config["platforms"] = copy.deepcopy(old_config.get("platforms", {}))
             new_config["app"]["check_interval"] = check_interval
             new_config["app"]["proxy_url"] = self.proxy_var.get().strip()
 
@@ -1259,6 +1701,12 @@ class SettingsTab(ttk.Frame):
                 raw_remote = self.remote_overlay_url_var.get().strip()
                 default_remote = "https://pub.cmdev.pw/StreamTail/overlay.html"
                 new_config["app"]["remote_overlay_url"] = raw_remote if raw_remote else default_remote
+            if hasattr(self, "overlay_hide_commands_var"):
+                new_config["overlay"] = {
+                    **old_config.get("overlay", {}),
+                    "hide_commands": self.overlay_hide_commands_var.get(),
+                    "command_prefixes": self.overlay_command_prefixes_var.get().strip() or "!./?$#",
+                }
 
             if hasattr(self, "ds_webhook_var"):
                 template_str = (
@@ -1277,7 +1725,18 @@ class SettingsTab(ttk.Frame):
             db.set_setting("theme_name", selected_theme)
 
             for pid, vars_dict in self.auth_vars.items():
-                plat_cfg = new_config["platforms"].setdefault(pid, {})
+                auth_target = pid
+                if pid not in self.platform_draft:
+                    auth_target = next(
+                        (
+                            name for name in self.platform_draft
+                            if self._platform_type(name) == self._platform_type(pid)
+                        ),
+                        "",
+                    )
+                if not auth_target:
+                    continue
+                plat_cfg = new_config["platforms"].setdefault(auth_target, {})
                 for k, v in vars_dict.items():
                     if isinstance(v, tk.Text):
                         plat_cfg[k] = v.get("1.0", tk.END).strip()
@@ -1291,9 +1750,29 @@ class SettingsTab(ttk.Frame):
                 for key, var in vars_dict.items():
                     if key != "enabled":
                         if isinstance(var, tk.Text):
-                            plat_cfg[key] = var.get("1.0", tk.END).strip()
+                            try:
+                                custom_config = json.loads(var.get("1.0", tk.END))
+                            except json.JSONDecodeError as exc:
+                                messagebox.showerror(
+                                    "Своя платформа",
+                                    f"Некорректный JSON в {plat_name}: {exc}",
+                                )
+                                return
+                            if not isinstance(custom_config, dict):
+                                messagebox.showerror(
+                                    "Своя платформа",
+                                    f"Настройки {plat_name} должны быть JSON-объектом.",
+                                )
+                                return
+                            enabled = plat_cfg["enabled"]
+                            plat_cfg.clear()
+                            plat_cfg.update(custom_config)
+                            plat_cfg["enabled"] = enabled
                         else:
                             plat_cfg[key] = var.get().strip()
+
+            for removed_name in set(new_config["platforms"]) - set(self.platform_draft):
+                new_config["platforms"].pop(removed_name, None)
 
             if hasattr(self, "tts_enabled_var"):
                 try:
@@ -1307,26 +1786,38 @@ class SettingsTab(ttk.Frame):
 
                 new_config["tts"] = {
                     "enabled": self.tts_enabled_var.get(),
+                    "provider": self._tts_provider_id(self.tts_provider_var.get()),
                     "voice": self.tts_voice_var.get().split(" ")[0],
                     "rate": self.tts_rate_var.get(),
                     "volume": self.tts_vol_var.get(),
                     "audio_device": self.tts_device_var.get(),
+                    "proxy_url": self.tts_proxy_var.get().strip(),
                     "read_author": self.tts_read_author_var.get(),
                     "template": self.tts_template_var.get(),
                     "max_length": max_len,
                     "max_queue": max_q,
                     "skip_bots": self.tts_skip_bots_var.get(),
                     "skip_commands": self.tts_skip_commands_var.get(),
+                    "command_prefixes": self.tts_command_prefixes_var.get().strip() or "!./?$#",
                     "skip_duplicates": self.tts_skip_dups_var.get(),
                     "duplicate_cooldown": dup_cd,
                     "blacklisted_users": self.tts_blacklist_var.get().strip(),
                     "ignored_users": existing_ignored,
                     "regex_filter": self.tts_regex_var.get().strip(),
-                    "platforms": {p: var.get() for p, var in getattr(self, "tts_plat_vars", {}).items()}
+                    "platforms": {p: var.get() for p, var in getattr(self, "tts_plat_vars", {}).items()},
+                    "platform_providers": {
+                        p: self._tts_provider_id(var.get())
+                        for p, var in getattr(self, "tts_platform_provider_vars", {}).items()
+                    },
+                    "platform_voices": {
+                        p: var.get().split(" ")[0]
+                        for p, var in getattr(self, "tts_platform_voice_vars", {}).items()
+                    }
                 }
 
             changed_platforms = set()
             all_enabled_platforms = set()
+            changed_platforms.update(set(old_config.get("platforms", {})) - set(new_config["platforms"]))
 
             link_keys = {
                 "twitch": ["channel", "proxy_url"],
@@ -1334,24 +1825,33 @@ class SettingsTab(ttk.Frame):
                 "kick": ["channel", "token", "proxy_url"],
                 "goodgame": ["channel", "proxy_url"],
                 "livevk": ["owner_id", "token", "proxy_url"],
-                "rutube": ["channel_id", "broadcast_id", "token", "proxy_url"]
+                "rutube": ["channel_id", "broadcast_id", "token", "proxy_url"],
+                "custom": [],
             }
 
-            for p_name in ["twitch", "youtube", "livevk", "kick", "rutube", "goodgame"]:
+            for p_name, vars_dict in self.platform_entries.items():
+                platform_type = self._platform_type(p_name)
                 old_p_cfg = old_config.get("platforms", {}).get(p_name, {})
                 new_p_cfg = new_config.get("platforms", {}).get(p_name, {})
 
                 if new_p_cfg.get("enabled"):
                     all_enabled_platforms.add(p_name)
 
-                keys_to_check = link_keys.get(p_name, [])
+                keys_to_check = link_keys.get(platform_type, [])
+                if platform_type == "custom":
+                    old_custom = {key: value for key, value in old_p_cfg.items() if key != "enabled"}
+                    new_custom = {key: value for key, value in new_p_cfg.items() if key != "enabled"}
+                    if old_custom != new_custom:
+                        changed_platforms.add(p_name)
+                        continue
                 for k in keys_to_check:
-                    if old_p_cfg.get(k, "").strip() != new_p_cfg.get(k, "").strip():
+                    if str(old_p_cfg.get(k, "")).strip() != str(new_p_cfg.get(k, "")).strip():
                         changed_platforms.add(p_name)
                         break
 
             profile_manager.save_current_profile_config(new_config)
             self.app_core.update_app_config(new_config)
+            self._build_tts_platform_controls(self.tts_platform_frame, new_config.get("tts", {}))
 
             theme_manager.apply_theme(self.app_core.gui.root)
             self.app_core.gui.apply_theme_to_custom_widgets()
@@ -1362,7 +1862,7 @@ class SettingsTab(ttk.Frame):
                     asyncio.create_task(self.app_core.restart_all_chats())
                 else:
                     for p in changed_platforms:
-                        self.app_core.gui.clear_platform_chat(p)
+                        self.app_core.gui.clear_platform_chat(self._platform_type(p))
                         asyncio.create_task(self.app_core.restart_platform_chat(p))
 
             messagebox.showinfo("Успех", "Все настройки и профиль успешно сохранены!")

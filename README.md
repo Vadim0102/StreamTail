@@ -1,6 +1,6 @@
 # StreamTail <img src="assets/icon.png" width="28">
 
-![Version](https://img.shields.io/badge/version-3.7.0-blue.svg) <!-- VERSION -->
+![Version](https://img.shields.io/badge/version-4.0.0-blue.svg) <!-- VERSION -->
 ![Python](https://img.shields.io/badge/python-3.10%2B-green.svg)
 ![License](https://img.shields.io/badge/license-Apache%202.0-lightgrey.svg)
 
@@ -100,10 +100,19 @@ streamtail/
    pip install -r requirements.txt
    ```
 
-3. Запустите приложение:
-   ```bash
-   python main.py
-   ```
+## ▶️ Запуск
+
+По умолчанию запускается веб-интерфейс StreamTail, который открывается в браузере:
+
+```bash
+python main.py
+```
+
+Для запуска прежнего настольного интерфейса Tkinter используйте аргумент `--desktop` (или `-d`):
+
+```bash
+python main.py --desktop
+```
 
 ## ⚙️ Быстрый старт
 
@@ -115,3 +124,39 @@ streamtail/
     *   **VK Live:** Скопируйте JSON-строку `auth` из LocalStorage сайта.
     *   **Twitch / YouTube / GoodGame:** Введите Client ID / Secret ваших созданных приложений во вкладке **Настройки**, после чего пройдите авторизацию в 1 клик во вкладке **Авторизация**.
 4. Нажмите **Сохранить настройки** и наслаждайтесь удобным мультивещанием!
+
+## Своя платформа (HTTP API / WebSocket)
+
+Во вкладке **Настройки → Подключения** добавьте подключение **custom** и задайте имя. В веб-интерфейсе его поля доступны в JSON-редакторе настроек; в настольном приложении весь конфиг подключения редактируется одним JSON-объектом. Несколько custom-подключений можно создать отдельно.
+
+Плагин поддерживает проверку статуса через HTTP, получение сообщений из HTTP polling или WebSocket, а также отправку сообщений по HTTP или в подключенный WebSocket. URL-поля поддерживают `{channel}` и `{instance_id}`; шаблоны тела и WebSocket subscribe дополнительно поддерживают `{text}` и `{reply_to}`. Пути к значениям ответа задаются через точку, например `data.messages`; для списка сообщений можно использовать `data.messages.*`.
+
+Пример конфига для HTTP API (ответы статуса и чата ожидаются в JSON):
+
+```json
+{
+  "name": "Моя платформа",
+  "color": "#89b4fa",
+  "channel": "my-channel",
+  "status_url": "https://example.com/api/channels/{channel}",
+  "status_headers": {"Authorization": "Bearer YOUR_TOKEN"},
+  "status_live_path": "stream.online",
+  "status_title_path": "stream.title",
+  "status_game_path": "stream.category",
+  "status_viewers_path": "stream.viewers",
+  "chat_mode": "polling",
+  "chat_url": "https://example.com/api/channels/{channel}/messages",
+  "chat_headers": {"Authorization": "Bearer YOUR_TOKEN"},
+  "chat_messages_path": "data.messages",
+  "chat_id_path": "id",
+  "chat_author_path": "user.name",
+  "chat_text_path": "text",
+  "chat_timestamp_path": "created_at",
+  "poll_interval": 5,
+  "send_url": "https://example.com/api/channels/{channel}/messages",
+  "send_headers": {"Authorization": "Bearer YOUR_TOKEN"},
+  "send_body": {"text": "{text}", "reply_to": "{reply_to}"}
+}
+```
+
+Для WebSocket установите `"chat_mode": "websocket"` и укажите `chat_url`. Если сервер ожидает команду подписки, задайте `chat_subscribe`, например `{"action":"subscribe","channel":"{channel}"}`. Приём сообщений настраивается теми же `chat_messages_path` и `chat_*_path`; отправка через сокет использует JSON-шаблон `send_body`. Для отключения чата задайте `"chat_mode": "none"`. Создание и управление трансляциями (запуск/остановка, изменение названия и категории) настраиваемыми API-методами пока не поддерживается.

@@ -10,6 +10,8 @@ from app.platforms.twitch.eventsub import TwitchEventSubClient
 
 
 class TwitchPlugin(BasePlugin):
+    local_chat_echo_required = True
+
     def __init__(self, config=None):
         super().__init__(config)
         self.client_id = self.config.get("client_id")
@@ -140,8 +142,8 @@ class TwitchPlugin(BasePlugin):
     async def ban_chat_user(self, user_id: str, reason: str = "", duration: int = None) -> bool:
         return await self.api_client.ban_user(user_id, reason, duration)
 
-    def register_sent_echo(self, echo_id: str):
-        self.chat_client.register_sent_echo(echo_id)
+    def register_sent_echo(self, echo_id: str, text: str):
+        self.chat_client.register_sent_echo(echo_id, text)
 
     async def start_chat_listener(self):
         await self.chat_client.start()

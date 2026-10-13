@@ -309,6 +309,12 @@ class GoodGameChatClient:
                     if not self._running:
                         break
                     try:
+                        # record raw websocket message
+                        try:
+                            from app.utils import raw_log
+                            raw_log.write_raw("goodgame", {"raw_message": raw_message}, event="ws_raw", redact=True)
+                        except Exception:
+                            pass
                         data = json.loads(raw_message)
                         self._handle_ws_message(data)
                     except Exception as ex:
@@ -358,6 +364,14 @@ class GoodGameChatClient:
 
         if msg_type in ("message", "welcome_data", "channel_history"):
             is_bulk_history = msg_type in ("welcome_data", "channel_history")
+
+            # record raw message block
+            try:
+                from app.utils import raw_log
+                raw_log.write_raw("goodgame", {"msg_type": msg_type, "msg_data": msg_data}, event="ws_message_block", redact=True)
+            except Exception:
+                pass
+
             # Помечаем "историческими" только сообщения самой первой загрузки
             # истории за время жизни клиента. При последующих реконнектах тот же
             # запрос истории используется лишь для докачки пропущенных во время
@@ -372,7 +386,7 @@ class GoodGameChatClient:
                 from app.core.service_container import container
                 bus = container.get("event_bus")
                 if bus:
-                    bus.emit("chat.history_loaded", {"platform": "goodgame"})
+                    bus.emit("chat.history_loaded", {"platform": self.plugin.instance_id})
             else:
                 messages = [msg_data]
 
@@ -441,7 +455,7 @@ class GoodGameChatClient:
 
                 chat_msg = ChatMessage(
                     id=msg_id,
-                    platform="goodgame",
+                    platform=self.plugin.instance_id,
                     author=author,
                     text=text,
                     timestamp=timestamp,

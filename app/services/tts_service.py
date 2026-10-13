@@ -6,20 +6,43 @@ import os
 from collections import OrderedDict
 from app.utils.logger import logger
 from app.utils.log_redact import redact
+from app.utils.text_utils import is_chat_command
 
 try:
     import edge_tts
+    EDGE_TTS_AVAILABLE = True
+except ImportError:
+    edge_tts = None
+    EDGE_TTS_AVAILABLE = False
+
+try:
+    from gtts import gTTS
+    GOOGLE_TTS_AVAILABLE = True
+except ImportError:
+    gTTS = None
+    GOOGLE_TTS_AVAILABLE = False
+
+try:
     import sounddevice as sd
     import soundfile as sf
-    TTS_AVAILABLE = True
+    AUDIO_AVAILABLE = True
 except ImportError:
-    TTS_AVAILABLE = False
-    logger.warning("TTSService: edge-tts, sounddevice или soundfile не установлены.")
+    sd = None
+    sf = None
+    AUDIO_AVAILABLE = False
+
+TTS_AVAILABLE = AUDIO_AVAILABLE and (EDGE_TTS_AVAILABLE or GOOGLE_TTS_AVAILABLE)
+TTS_PROVIDERS = ("edge", "google")
+
+if not TTS_AVAILABLE:
+    logger.warning(
+        "TTSService: для озвучки установите sounddevice, soundfile и хотя бы один движок: edge-tts или gTTS."
+    )
 
 
 def get_output_audio_devices() -> list:
     devices = []
-    if not TTS_AVAILABLE:
+    if not AUDIO_AVAILABLE:
         return devices
     try:
         all_devs = sd.query_devices()
@@ -32,6 +55,17 @@ def get_output_audio_devices() -> list:
     except Exception as e:
         logger.debug(f"TTS: ошибка запроса аудиоустройств: {e!r}")
     return devices
+
+
+def _is_transient_tts_error(error: Exception) -> bool:
+    message = str(error)
+    return (
+        "NoAudioReceived" in type(error).__name__
+        or "ClientConnectorError" in str(type(error))
+        or isinstance(error, (asyncio.TimeoutError, ConnectionError))
+        or "ConnectionResetError" in message
+        or "Cannot connect" in message
+    )
 
 
 class TTSService:
@@ -65,7 +99,7 @@ class TTSService:
             self._history_log_timer.cancel()
             self._history_log_timer = None
         self.clear_queue()
-        if TTS_AVAILABLE:
+        if AUDIO_AVAILABLE:
             try:
                 sd.stop()
             except Exception:
@@ -83,7 +117,7 @@ class TTSService:
             except Exception:
                 break
 
-        if TTS_AVAILABLE:
+        if AUDIO_AVAILABLE:
             try:
                 sd.stop()
             except Exception as e:
@@ -134,8 +168,9 @@ class TTSService:
         if not clean_text:
             return
 
+        platform_type = platform.split("__", 1)[0]
         platforms_cfg = self.config.get("platforms", {})
-        if not platforms_cfg.get(platform, True):
+        if not platforms_cfg.get(platform, platforms_cfg.get(platform_type, True)):
             return
 
         if self.config.get("skip_bots", True):
@@ -148,7 +183,8 @@ class TTSService:
             if "bot" in badges:
                 return
 
-        if self.config.get("skip_commands", True) and (clean_text.startswith("!") or clean_text.startswith("/")):
+        command_prefixes = self.config.get("command_prefixes", "!./?$#")
+        if self.config.get("skip_commands", True) and is_chat_command(clean_text, command_prefixes):
             logger.debug(f"TTS: пропущена чат-команда '{clean_text}' от {author_name}")
             return
 
@@ -186,9 +222,13 @@ class TTSService:
             if len(self.seen_texts) > 200:
                 self.seen_texts.popitem(last=False)
 
+        # Безопасное форматирование шаблона речи независимо от фильтра дублей.
         if self.config.get("read_author", True):
             template = self.config.get("template", "{author} пишет: {text}")
-            formatted_text = template.format(author=author_name, text=clean_text)
+            try:
+                formatted_text = template.format(author=author_name, text=clean_text)
+            except Exception:
+                formatted_text = f"{author_name} пишет: {clean_text}"
         else:
             formatted_text = clean_text
 
@@ -201,40 +241,84 @@ class TTSService:
             logger.debug(f"TTS: Очередь переполнена ({self.queue.qsize()}/{max_queue}). Сообщение пропущено.")
             return
 
-        await self.queue.put(formatted_text)
+        provider = self.config.get("platform_providers", {}).get(
+            platform,
+            self.config.get("platform_providers", {}).get(
+                platform_type, self.config.get("provider", "edge")
+            ),
+        )
+        if provider not in TTS_PROVIDERS:
+            logger.warning(f"TTS: неизвестный движок {provider!r} для платформы {platform}; используется Edge TTS.")
+            provider = "edge"
+        voice = self.config.get("platform_voices", {}).get(
+            platform,
+            self.config.get("platform_voices", {}).get(
+                platform_type,
+                self.config.get("voice", "ru-RU-DmitryNeural" if provider == "edge" else "ru"),
+            ),
+        )
+        await self.queue.put((formatted_text, provider, voice))
 
     async def speak_test(self, custom_settings: dict = None):
         cfg = custom_settings or self.config
         test_text = "Проверка озвучки чата StreamTail успешно выполнена."
+        provider = cfg.get("provider", "edge")
         voice = cfg.get("voice", "ru-RU-DmitryNeural")
         rate = cfg.get("rate", "+0%")
         volume = cfg.get("volume", "+0%")
         audio_dev = cfg.get("audio_device", "По умолчанию")
 
-        await self._play_speech(test_text, voice, rate, volume, audio_dev)
+        await self._play_speech(
+            test_text,
+            voice,
+            rate,
+            volume,
+            audio_dev,
+            proxy_url=cfg.get("proxy_url"),
+            provider=provider,
+        )
 
     async def _tts_worker(self):
         while self.running:
             try:
-                phrase = await self.queue.get()
-                if not self.running:
-                    self.queue.task_done()
-                    break
+                queued_item = await self.queue.get()
+            except asyncio.CancelledError:
+                break
 
-                voice = self.config.get("voice", "ru-RU-DmitryNeural")
+            try:
+                if not self.running:
+                    break
+                if isinstance(queued_item, tuple) and len(queued_item) == 3:
+                    phrase, provider, voice = queued_item
+                elif isinstance(queued_item, tuple):
+                    phrase, voice = queued_item
+                    provider = self.config.get("provider", "edge")
+                else:
+                    phrase = queued_item
+                    provider = self.config.get("provider", "edge")
+                    voice = self.config.get("voice", "ru-RU-DmitryNeural")
                 rate = self.config.get("rate", "+0%")
                 volume = self.config.get("volume", "+0%")
                 audio_dev = self.config.get("audio_device", "По умолчанию")
-
-                await self._play_speech(phrase, voice, rate, volume, audio_dev)
-                self.queue.task_done()
+                await self._play_speech(phrase, voice, rate, volume, audio_dev, provider=provider)
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.debug(f"TTS worker error: {e!r}")
                 await asyncio.sleep(0.3)
+            finally:
+                self.queue.task_done()
 
-    async def _play_speech(self, text: str, voice: str, rate: str, volume: str, device_name: str):
+    async def _play_speech(
+        self,
+        text: str,
+        voice: str,
+        rate: str,
+        volume: str,
+        device_name: str,
+        proxy_url: str | None = None,
+        provider: str = "edge",
+    ):
         if not TTS_AVAILABLE or not text or not self.running:
             return
 
@@ -244,23 +328,40 @@ class TTSService:
                 return
 
             from app.utils.http_client import get_proxy_settings
-            # У TTS может быть собственный прокси (app_config.platforms.tts.proxy_url),
+            # У TTS может быть собственный прокси (app_config.tts.proxy_url),
             # который приоритетнее общего app.proxy_url — см. пояснение у предупреждения
             # ниже про несовместимость edge-tts с SOCKS5.
-            proxy_url = get_proxy_settings("tts")
-
-            communicate = edge_tts.Communicate(
-                text,
-                voice,
-                rate=rate,
-                volume=volume,
-                proxy=proxy_url
-            )
+            proxy_url = proxy_url or self.config.get("proxy_url") or get_proxy_settings("tts")
 
             with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp_file:
                 tmp_path = tmp_file.name
 
-            await communicate.save(tmp_path)
+            if provider == "edge":
+                if not EDGE_TTS_AVAILABLE:
+                    raise RuntimeError("Движок Edge TTS недоступен: установите edge-tts.")
+                for attempt in range(3):
+                    communicate = edge_tts.Communicate(
+                        text,
+                        voice,
+                        rate=rate,
+                        volume=volume,
+                        proxy=proxy_url
+                    )
+                    try:
+                        await communicate.save(tmp_path)
+                        break
+                    except Exception as error:
+                        if not _is_transient_tts_error(error) or attempt == 2:
+                            raise
+                        logger.debug(f"TTS: временная ошибка синтеза, повтор {attempt + 1}/2.")
+                        await asyncio.sleep(attempt + 1)
+            elif provider == "google":
+                if not GOOGLE_TTS_AVAILABLE:
+                    raise RuntimeError("Движок Google TTS недоступен: установите gTTS.")
+                synthesis = gTTS(text=text, lang=voice)
+                await asyncio.to_thread(synthesis.save, tmp_path)
+            else:
+                raise ValueError(f"Неизвестный движок TTS: {provider}")
 
             if not self.running:
                 return
@@ -277,15 +378,14 @@ class TTSService:
             await loop.run_in_executor(None, self._read_and_play_audio_sync, tmp_path, device_id)
 
         except asyncio.CancelledError:
-            if TTS_AVAILABLE:
+            if AUDIO_AVAILABLE:
                 try:
                     sd.stop()
                 except Exception:
                     pass
             raise
         except Exception as e:
-            err_msg = str(e)
-            if "ClientConnectorError" in str(type(e)) or "ConnectionResetError" in err_msg or "Cannot connect" in err_msg:
+            if provider == "edge" and _is_transient_tts_error(e):
                 # Раньше это предупреждение всегда советовало "указать прокси" — даже
                 # когда общий прокси уже настроен и рабочий (используется чатами
                 # Twitch/VK). Причина в том, что edge-tts синтезирует речь через
@@ -293,25 +393,24 @@ class TTSService:
                 # вида socks5://... либо тихо игнорируется, либо валит соединение —
                 # именно это и происходило здесь. Сообщение теперь называет
                 # настоящую причину и не вводит в заблуждение, если прокси уже стоит.
-                if proxy_url:
+                if proxy_url and proxy_url.split(":", 1)[0].lower().startswith("socks"):
+                    logger.warning(
+                        "🔊 TTS: Edge TTS не получил аудио. SOCKS-прокси не поддерживается; "
+                        "задайте отдельный HTTP(S)-прокси в настройках озвучки."
+                    )
+                elif proxy_url:
                     scheme = proxy_url.split(":", 1)[0].lower()
-                    if scheme.startswith("socks"):
-                        logger.warning(
-                            "🔊 TTS: Серверы синтеза Microsoft недоступны напрямую, а настроенный прокси "
-                            f"({scheme}) не поддерживается движком озвучки — он умеет работать только "
-                            "через HTTP/HTTPS-прокси. Укажите отдельный HTTP(S)-прокси для TTS "
-                            "(app_config.platforms.tts.proxy_url) или общий прокси в формате http(s)://."
-                        )
-                    else:
-                        logger.warning(
-                            f"🔊 TTS: Не удалось подключиться к серверам синтеза Microsoft через прокси {scheme}. "
-                            "Проверьте его доступность в Настройках StreamTail."
-                        )
+                    logger.warning(
+                        f"🔊 TTS: Не удалось получить аудио от Microsoft Edge TTS через прокси {scheme}. "
+                        "Проверьте адрес прокси и доступность сервиса синтеза."
+                    )
                 else:
                     logger.warning(
-                        "🔊 TTS: Серверы синтеза Microsoft заблокированы провайдером или сбросили соединение. "
-                        "Укажите SOCKS5/HTTP прокси в Настройках StreamTail!"
+                        "🔊 TTS: Microsoft Edge TTS не вернул аудио. Проверьте доступность сервиса "
+                        "или укажите HTTP(S)-прокси в настройках озвучки."
                     )
+            elif isinstance(e, RuntimeError) and "движок" in str(e).lower():
+                logger.warning(f"🔊 TTS: {e}")
             else:
                 # repr(e) у сетевых исключений edge-tts обычно содержит полный wss://
                 # URL с TrustedClientToken/Sec-MS-GEC/ConnectionId — это токены доступа

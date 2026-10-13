@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>StreamTail OBS Dock</title>
+    <link rel="stylesheet" href="./dock.css">
+</head>
+<body>
+<header class="dock-header">
+    <strong>StreamTail OBS Dock</strong>
+    <div class="dock-actions">
+        <button id="open-full" class="icon-button">Полное окно</button>
+        <button id="refresh" class="icon-button">Обновить</button>
+    </div>
+</header>
+<section id="status-bar" class="status-bar"></section>
+<main class="chat-wrap">
+    <div class="chat-head"><span>Мультичат</span><span id="connection" class="muted">подключение…</span></div>
+    <div id="messages" class="messages"></div>
+    <form id="chat-form" class="chat-form">
+        <select id="platform"></select>
+        <input id="text" autocomplete="off" placeholder="Сообщение в чат">
+        <button>Отправить</button>
+        <button type="button" id="global" class="secondary">Всем</button>
+    </form>
+</main>
+<script src="./dock.js"></script>
+</body>
+</html>

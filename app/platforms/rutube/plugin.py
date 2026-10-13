@@ -391,16 +391,22 @@ class RutubePlugin(BasePlugin):
                     logger.debug("RUTUBE Студия: список трансляций пуст (0 записей на сервере).")
                     return []
 
-                res_list = [
-                    {
+                res_list = []
+                for item in results:
+                    category = item.get("category")
+                    if isinstance(category, dict):
+                        category = category.get("id")
+                    if not (item.get("id") or item.get("video")):
+                        continue
+                    res_list.append({
                         "id": str(item.get("id") or item.get("video") or ""),
                         "title": item.get("title", "Без названия"),
                         "description": item.get("description", ""),
-                        "status": item.get("stream_status", "offline")
-                    }
-                    for item in results
-                    if item.get("id") or item.get("video")
-                ]
+                        "category_id": category or 22,
+                        "is_adult": item.get("is_adult", False),
+                        "is_hidden": item.get("is_hidden", False),
+                        "status": item.get("stream_status", "offline"),
+                    })
 
                 if res_list and not self._auto_broadcast_id:
                     self._auto_broadcast_id = res_list[0]["id"]
@@ -633,13 +639,13 @@ class RutubePlugin(BasePlugin):
     async def send_chat_message(self, text: str, reply_parent_msg_id: str = None) -> bool:
         return await self.chat_client.send_message(text, reply_parent_msg_id=reply_parent_msg_id)
 
-    def register_sent_echo(self, echo_id: str):
+    def register_sent_echo(self, echo_id: str, text: str = ""):
         if self._last_real_id:
             from app.core.service_container import container
             bus = container.get("event_bus")
             if bus:
                 bus.emit("chat.message_id_updated", {
-                    "platform": "rutube",
+                    "platform": self.instance_id,
                     "old_id": echo_id,
                     "new_id": self._last_real_id
                 })

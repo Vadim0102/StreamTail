@@ -15,6 +15,7 @@ class PlatformCard(tk.Frame):
 
     def __init__(self, parent, platform: str, app_core, *args, **kwargs):
         self.platform = platform
+        self.platform_type = platform.lower().split("__", 1)[0]
         self.app_core = app_core
 
         from app.utils import theme_manager
@@ -22,7 +23,7 @@ class PlatformCard(tk.Frame):
         theme_type = "light" if "Светлая" in theme_name else "dark"
         colors = theme_manager.get_theme_colors()
 
-        self.brand = BRAND_COLORS[theme_type].get(platform.lower(), BRAND_COLORS[theme_type]["twitch"])
+        self.brand = BRAND_COLORS[theme_type].get(self.platform_type, BRAND_COLORS[theme_type]["twitch"])
 
         super().__init__(
             parent,
@@ -42,6 +43,19 @@ class PlatformCard(tk.Frame):
 
         plugin = self.app_core.plugin_manager.get(platform)
         p_photo = plugin.get_icon_photo() if (plugin and hasattr(plugin, "get_icon_photo")) else None
+        platform_config = plugin.config if plugin else {}
+        target = (
+            platform_config.get("channel")
+            or platform_config.get("owner_id")
+            or platform_config.get("channel_id")
+            or platform_config.get("broadcast_id")
+            or ""
+        )
+        title = self.platform_type.upper()
+        if target:
+            title = f"{title} — {str(target)[:28]}"
+        elif "__" in platform:
+            title = f"{title} — ПОДКЛЮЧЕНИЕ {platform.split('__', 1)[1]}"
 
         if p_photo:
             self.lbl_icon = tk.Label(self.header_frame, image=p_photo, bg=self.brand["bg"])
@@ -50,14 +64,14 @@ class PlatformCard(tk.Frame):
 
         self.lbl_title = tk.Label(
             self.header_frame,
-            text=platform.upper(),
+            text=title,
             font=("Segoe UI", 11, "bold"),
             bg=self.brand["bg"],
             fg=self.brand["accent"]
         )
         self.lbl_title.pack(side="left")
 
-        if platform.lower() in ("youtube", "rutube", "livevk"):
+        if self.platform_type in ("youtube", "rutube", "livevk"):
             btn_cover = ttk.Button(self.header_frame, text="🖼 Обложка", command=self.on_upload_cover)
             btn_cover.pack(side="right")
 
@@ -118,7 +132,7 @@ class PlatformCard(tk.Frame):
             self.apply_frame, text="🛑 Завершить", command=self.on_stop
         )
 
-        if self.platform.lower() in ("youtube", "rutube"):
+        if self.platform_type in ("youtube", "rutube"):
             self.btn_arrow = ttk.Button(
                 self.apply_frame, text="▼", command=lambda: select_broadcast_dialog(self, self.platform, self.app_core), width=4
             )
@@ -184,14 +198,14 @@ class PlatformCard(tk.Frame):
 
         self.lbl_viewers.config(text=viewers_text)
 
-        if self.platform.lower() in ("youtube", "rutube", "livevk"):
+        if self.platform_type in ("youtube", "rutube", "livevk"):
             needs_publish = data.get("needs_publish", False)
             can_stop = data.get("can_stop", False)
 
             self.btn_publish.grid_forget()
             self.btn_stop.grid_forget()
 
-            start_col = 1 if self.platform.lower() in ("youtube", "rutube") else 0
+            start_col = 1 if self.platform_type in ("youtube", "rutube") else 0
             col_index = start_col
 
             if needs_publish:

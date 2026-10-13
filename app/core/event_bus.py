@@ -47,15 +47,18 @@ class EventBus:
                     loop = asyncio.get_running_loop()
                     task = loop.create_task(callback(data))
                     self._background_tasks.add(task)
+                    cb_name = getattr(callback, "__qualname__", str(callback))
+                    # Фиксируем параметры через аргументы по умолчанию в лямбде
                     task.add_done_callback(
-                        lambda t: self._on_task_completed(t, event_name, callback.__qualname__)
+                        lambda t, en=event_name, cn=cb_name: self._on_task_completed(t, en, cn)
                     )
                 except RuntimeError:
                     logger.warning(f"EventBus: отсутствует active loop для асинхронного события '{event_name}'")
             else:
                 callback(data)
         except Exception as e:
-            logger.error(f"EventBus: Исключение в обработчике '{event_name}' ({callback.__qualname__}): {e!r}")
+            cb_name = getattr(callback, "__qualname__", str(callback))
+            logger.error(f"EventBus: Исключение в обработчике '{event_name}' ({cb_name}): {e!r}")
 
     def _on_task_completed(self, task: asyncio.Task[Any], event_name: str, callback_name: str) -> None:
         self._background_tasks.discard(task)

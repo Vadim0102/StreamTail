@@ -93,9 +93,11 @@ def apply_theme(root) -> dict:
         borderwidth=1,
         focuscolor=colors["select_bg"],
     )
+    # Ensure button text color remains readable in all states (clam can override foreground in some states)
     style.map(
         "TButton",
         background=[("active", colors["select_bg"]), ("disabled", colors["bg"])],
+        foreground=[("active", colors["fg"]), ("!active", colors["fg"]), ("disabled", colors["bg"])],
     )
 
     style.configure(

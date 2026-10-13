@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#11111b">
+    <title>StreamTail — ожидание сервиса</title>
+    <link rel="stylesheet" href="./public-boot.css?v=20261009-2">
+    <script src="./public-boot.js?v=20261009-2" defer></script>
+</head>
+<body data-target="overlay">
+<main class="boot-card">
+    <div class="logo">StreamTail</div>
+    <h1>Ожидание StreamTail</h1>
+    <p id="boot-status" role="status">Подключаемся к приложению…</p>
+    <form id="token-form" hidden>
+        <label for="access-token">Ключ доступа StreamTail</label>
+        <div class="token-row">
+            <input id="access-token" type="password" autocomplete="off" placeholder="Введите ключ доступа">
+            <button type="submit">Подключить</button>
+        </div>
+    </form>
+    <span class="spinner" aria-hidden="true"></span>
+</main>
+<iframe id="app-frame" title="StreamTail chat overlay" hidden></iframe>
+</body>
+</html>

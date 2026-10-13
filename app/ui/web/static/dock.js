@@ -1,0 +1,136 @@
+const $ = id => document.getElementById(id);
+const urlParams = new URLSearchParams(location.search);
+const storedToken = urlParams.get("token") || localStorage.getItem("streamtail-token") || "";
+const wsOverride = urlParams.get("ws");
+const backendUrl = wsOverride ? new URL(wsOverride) : new URL(location.href);
+if (backendUrl.protocol === "ws:") backendUrl.protocol = "http:";
+if (backendUrl.protocol === "wss:") backendUrl.protocol = "https:";
+const api = path => {
+    const url = new URL(path, backendUrl);
+    if (storedToken) url.searchParams.set("token", storedToken);
+    return url.toString();
+};
+let socket;
+let reconnectTimer = null;
+function escapeHtml(value) { return String(value ?? "").replace(/[&<>'"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[c])); }
+function renderChatText(value) {
+    const allowedDomains = [
+        "static-cdn.jtvnw.net", "cdn.7tv.app", "cdn.betterttv.net",
+        "cdn.frankerfacez.com", "static.frankerfacez.com", "static.goodgame.ru",
+        "live.vkvideo.ru", "vkuserlive.ru", "userapi.com", "vk.com",
+        "ytimg.com", "googleusercontent.com", "ggpht.com"
+    ];
+    const isAllowedEmoteUrl = rawUrl => {
+        try {
+            const url = new URL(rawUrl, window.location.href);
+            const hostname = url.hostname.toLowerCase();
+            return url.protocol === "https:" && allowedDomains.some(
+                domain => hostname === domain || hostname.endsWith(`.${domain}`)
+            );
+        } catch {
+            return false;
+        }
+    };
+    return String(value ?? "").replace(/<img\b[^>]*>/gi, tag => {
+        const src = tag.match(/\bsrc\s*=\s*["']([^"']+)["']/i)?.[1]?.replace(/&amp;/g, "&");
+        if (!src || !isAllowedEmoteUrl(src)) return escapeHtml(tag);
+        const alt = tag.match(/\balt\s*=\s*["']([^"']*)["']/i)?.[1] || "";
+        const title = tag.match(/\btitle\s*=\s*["']([^"']*)["']/i)?.[1] || alt;
+        return `<img class="chat-emote" src="${escapeHtml(src)}" alt="${escapeHtml(alt)}" title="${escapeHtml(title)}" loading="lazy" referrerpolicy="no-referrer">`;
+    }).split(/(<img class="chat-emote"[^>]*>)/g).map(part =>
+        part.startsWith('<img class="chat-emote"') ? part : escapeHtml(part)
+    ).join("");
+}
+let platforms = [];
+const platformStyle = {
+    twitch: ["#a970ff", "M11.571 4.714h1.715v5.143h-1.715zm4.715 0H18v5.143h-1.714zM6 0L1.714 4.286v15.428h5.143V24l4.286-4.286h3.428L22.286 12V0zm14.571 11.143l-3.428 3.428h-3.429l-3 3v-3H6.857V1.714h13.714z"],
+    youtube: ["#ff4d67", "M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.5 12 3.5 12 3.5s-7.5 0-9.4.6A3 3 0 0 0 .5 6.2 31 31 0 0 0 0 12s0 3.9.5 5.8a3 3 0 0 0 2.1 2.1c1.9.6 9.4.6 9.4.6s7.5 0 9.4-.6a3 3 0 0 0 2.1-2.1A31 31 0 0 0 24 12s0-3.9-.5-5.8ZM9.5 15.6V8.4L15.8 12z"],
+    kick: ["#53fc18", "M4 3h6v7l6-7h7l-8 9 8 9h-7l-6-7v7H4z"],
+    livevk: ["#6da7ff", "M12 2C6.5 2 2 4.2 2 7v10c0 2.8 4.5 5 10 5s10-2.2 10-5V7c0-2.8-4.5-5-10-5Zm0 3c4.4 0 7 .9 7 2s-2.6 2-7 2-7-.9-7-2 2.6-2 7-2Zm0 14c-4.4 0-7-.9-7-2v-2c1.8 1 4.4 1.5 7 1.5s5.2-.5 7-1.5v2c0 1.1-2.6 2-7 2Z"],
+    goodgame: ["#ff9a57", "M3 6h18a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Zm2 5v2h2v2h2v-2h2v-2H9V9H7v2Z"],
+    rutube: ["#ff646d", "M4 3h16a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm5 4v10l8-5z"]
+};
+function platformIcon(name, customColor = null) {
+    const type = String(name).toLowerCase().split("__", 1)[0];
+    const [color, path] = platformStyle[type] || [customColor || "#89b4fa", "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm1 15h-2v-2h2zm0-4h-2V7h2z"];
+    return `<svg class="platform-icon" viewBox="0 0 24 24" aria-hidden="true" style="color:${color}"><path fill="currentColor" d="${path}"></path></svg>`;
+}
+async function request(path, options = {}) {
+    const response = await fetch(api(path), { ...options, headers: { "Content-Type": "application/json", ...(options.headers || {}) } });
+    if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || `HTTP ${response.status}`);
+    return response.json();
+}
+async function refresh() {
+    try {
+        const [status, data] = await Promise.all([request("/api/status"), request("/api/platforms")]);
+        platforms = data.platforms || [];
+        $("status-bar").innerHTML = platforms.map(platform => {
+            const item = status[platform.name] || {}, live = Boolean(item.is_live);
+            return `<span class="status-chip ${live ? "live" : ""}" title="${escapeHtml(platform.channel || platform.label || platform.name)}">${platformIcon(platform.name, platform.color)} ${live ? "●" : "○"} <span class="viewers">${live ? `👁 ${item.viewers ?? 0}` : ""}</span></span>`;
+        }).join("");
+        const platformSelect = $("platform");
+        const selectedPlatform = platformSelect.value;
+        const enabledPlatforms = platforms.filter(p => p.enabled);
+        platformSelect.innerHTML = enabledPlatforms.map(p =>
+            `<option value="${escapeHtml(p.name)}">${escapeHtml(p.channel ? `${p.label || p.name} (${p.channel})` : p.label || p.name)}</option>`
+        ).join("");
+        if (enabledPlatforms.some(p => p.name === selectedPlatform)) {
+            platformSelect.value = selectedPlatform;
+        }
+    } catch {
+        platforms = [];
+        $("status-bar").textContent = "Ожидание StreamTail…";
+    }
+}
+function connect() {
+    const socketUrl = new URL(wsOverride || "/api/chat/ws", location.href);
+    if (socketUrl.protocol === "http:") socketUrl.protocol = "ws:";
+    if (socketUrl.protocol === "https:") socketUrl.protocol = "wss:";
+    if (storedToken) socketUrl.searchParams.set("token", storedToken);
+    socket = new WebSocket(socketUrl);
+    socket.onopen = () => {
+        $("connection").textContent = "подключено";
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    };
+    socket.onclose = () => {
+        $("connection").textContent = "StreamTail недоступен — повторное подключение…";
+        if (!reconnectTimer) reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            connect();
+        }, 3000);
+    };
+    const messageElementId = (platform, id) => `chat-${encodeURIComponent(platform)}-${encodeURIComponent(id)}`;
+    socket.onmessage = event => {
+        const data = JSON.parse(event.data);
+        if (data.action === "update_id") {
+            const message = $(messageElementId(String(data.platform || "").toLowerCase(), data.old_id));
+            if (message) {
+                message.id = messageElementId(String(data.platform || "").toLowerCase(), data.new_id);
+                message.querySelectorAll("[data-a='delete']").forEach(button => {
+                    button.dataset.i = data.new_id;
+                });
+            }
+            return;
+        }
+        if (!data.id || data.is_history || data.action) return;
+        const platformId = String(data.platform || "").toLowerCase();
+        const elementId = messageElementId(platformId, data.id);
+        if ($(elementId)) return;
+        const platformType = platformId.split("__", 1)[0];
+        const target = platforms.find(item => item.name.toLowerCase() === platformId)?.channel || "";
+        const platform = escapeHtml(platformId), id = escapeHtml(data.id), userId = escapeHtml(data.author?.id || data.author?.name || "");
+        const platformInfo = platforms.find(item => item.name.toLowerCase() === platformId);
+        const style = platformStyle[platformType] || [platformInfo?.color || "#89b4fa"];
+        const line = document.createElement("div"); line.id = elementId; line.className = "message"; line.style.setProperty("--brand", style[0]);
+        line.innerHTML = `<span class="message-platform" title="${escapeHtml(platformInfo?.label || platformType)}">${platformIcon(platformType, style[0])}${target ? `<span>${escapeHtml(target)}</span>` : ""}</span><span class="message-copy"><b style="color:${style[0]}">${escapeHtml(data.author?.name || "Аноним")}</b>: ${renderChatText(data.text || "")}</span><span class="moderation"><button data-a="delete" data-p="${platform}" data-i="${id}">×</button><button data-a="timeout" data-p="${platform}" data-i="${userId}">T</button><button data-a="ban" data-p="${platform}" data-i="${userId}">B</button></span>`;
+        $("messages").appendChild(line); $("messages").scrollTop = $("messages").scrollHeight;
+        line.querySelectorAll("[data-a]").forEach(button => button.onclick = () => socket.send(JSON.stringify({ action: button.dataset.a, platform: button.dataset.p, ...(button.dataset.a === "delete" ? { msg_id: button.dataset.i } : { user_id: button.dataset.i, duration: 600 }) })));
+    };
+}
+function send(text, platform) { if (socket?.readyState === WebSocket.OPEN && text.trim()) socket.send(JSON.stringify({ action: platform ? "send" : "send_global", ...(platform ? { platform, text } : { text }) })); }
+$("open-full").onclick = () => { const url = new URL("/", backendUrl); if (storedToken) url.searchParams.set("token", storedToken); const popup = window.open(url, "StreamTailFull", "popup=yes,width=1280,height=900,resizable=yes,scrollbars=yes"); if (!popup) window.open(url, "_blank"); };
+$("refresh").onclick = refresh;
+$("chat-form").onsubmit = event => { event.preventDefault(); send($("text").value, $("platform").value); $("text").value = ""; };
+$("global").onclick = () => { send($("text").value); $("text").value = ""; };
+refresh(); connect(); setInterval(refresh, 15000);

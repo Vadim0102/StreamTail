@@ -2,7 +2,43 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 import asyncio
 import copy
+import sys
 from app.utils.logger import logger
+from app.utils import theme_manager
+from app.utils.capture_protection import protect_window_if_enabled
+from app.utils.paths import get_asset_path
+
+
+def _platform_type(platform: str) -> str:
+    return platform.lower().split("__", 1)[0]
+
+
+def _save_instance_broadcast_id(app_core, instance_id: str, broadcast_id: str) -> None:
+    new_config = copy.deepcopy(app_core.config)
+    platform_cfg = new_config.setdefault("platforms", {}).setdefault(instance_id, {})
+    platform_cfg["broadcast_id"] = broadcast_id
+    app_core.update_app_config(new_config)
+
+
+def _setup_dialog(window):
+    colors = theme_manager.get_theme_colors()
+    window.configure(bg=colors["bg"])
+
+    icon_path = get_asset_path("icon.ico")
+    if icon_path.exists():
+        try:
+            if sys.platform == "win32":
+                window.iconbitmap(str(icon_path))
+            else:
+                from PIL import ImageTk, Image
+                img = Image.open(icon_path)
+                photo = ImageTk.PhotoImage(img)
+                window.iconphoto(True, photo)
+                window._icon_ref = photo
+        except Exception as e:
+            logger.debug(f"Ошибка установки иконки диалога: {e}")
+
+    protect_window_if_enabled(window)
 
 
 def select_broadcast_dialog(parent_card, platform: str, app_core):
@@ -13,11 +49,12 @@ def select_broadcast_dialog(parent_card, platform: str, app_core):
     dialog.transient(parent_card.winfo_toplevel())
     dialog.grab_set()
 
+    _setup_dialog(dialog)
+
     lbl_loading = ttk.Label(dialog, text="⏳ Загрузка списка трансляций, пожалуйста подождите...",
                             font=("Segoe UI", 10))
     lbl_loading.pack(pady=10)
 
-    from app.utils import theme_manager
     colors = theme_manager.get_theme_colors()
 
     listbox = tk.Listbox(
@@ -39,23 +76,52 @@ def select_broadcast_dialog(parent_card, platform: str, app_core):
         nonlocal broadcasts
         plugin = app_core.plugin_manager.get(platform)
         if not plugin:
-            lbl_loading.config(text="❌ Ошибка: Плагин платформы не найден")
+            try:
+                if lbl_loading.winfo_exists():
+                    lbl_loading.config(text="❌ Ошибка: Плагин платформы не найден")
+            except tk.TclError:
+                pass
             return
 
         if not plugin.token:
-            lbl_loading.config(text="❌ Нет токена авторизации/кук. Настройте платформу!")
+            try:
+                if lbl_loading.winfo_exists():
+                    lbl_loading.config(text="❌ Нет токена авторизации/кук. Настройте платформу!")
+            except tk.TclError:
+                pass
             return
 
         if hasattr(plugin, "get_broadcasts"):
             broadcasts = await plugin.get_broadcasts()
-            lbl_loading.config(text="Выберите нужную трансляцию:")
-            listbox.delete(0, tk.END)
-            if not broadcasts:
-                listbox.insert(tk.END, "Трансляции не найдены.")
-            for item in broadcasts:
-                listbox.insert(tk.END, f"[{item['status'].upper()}] {item['title']} (ID: {item['id']})")
+            try:
+                if not (lbl_loading.winfo_exists() and listbox.winfo_exists()):
+                    return
+                lbl_loading.config(text="Выберите нужную трансляцию:")
+                listbox.delete(0, tk.END)
+                if not broadcasts:
+                    listbox.insert(tk.END, "Трансляции не найдены.")
+                for item in broadcasts:
+                    # protect against widget being destroyed while iterating
+                    if not listbox.winfo_exists():
+                        break
+                    try:
+                        channel_title = f"{item['channel_title']} · " if item.get("channel_title") else ""
+                        external_label = " · внешний эфир" if item.get("managed") is False else ""
+                        listbox.insert(
+                            tk.END,
+                            f"[{item['status'].upper()}] {channel_title}{item['title']}{external_label} (ID: {item['id']})",
+                        )
+                    except tk.TclError:
+                        break
+            except tk.TclError:
+                # UI no longer exists
+                return
         else:
-            lbl_loading.config(text="❌ Платформа не поддерживает выбор стримов")
+            try:
+                if lbl_loading.winfo_exists():
+                    lbl_loading.config(text="❌ Платформа не поддерживает выбор стримов")
+            except tk.TclError:
+                pass
 
     asyncio.create_task(fetch_and_fill())
 
@@ -66,16 +132,13 @@ def select_broadcast_dialog(parent_card, platform: str, app_core):
             if idx < len(broadcasts):
                 selected = broadcasts[idx]
 
-                if platform.lower() == "youtube":
-                    from app.auth.token_store import get_token, set_token
-                    tok = get_token("youtube") or {}
-                    tok["broadcast_id"] = selected["id"]
-                    set_token("youtube", tok)
-                elif platform.lower() == "rutube":
-                    new_config = copy.deepcopy(app_core.config)
-                    platform_cfg = new_config.setdefault("platforms", {}).setdefault("rutube", {})
-                    platform_cfg["broadcast_id"] = selected["id"]
-                    app_core.update_app_config(new_config)
+                if _platform_type(platform) == "youtube":
+                    plugin = app_core.plugin_manager.get(platform)
+                    if plugin:
+                        plugin.select_broadcast(selected["id"])
+                    _save_instance_broadcast_id(app_core, platform, selected["id"])
+                elif _platform_type(platform) == "rutube":
+                    _save_instance_broadcast_id(app_core, platform, selected["id"])
 
                 messagebox.showinfo("Успех", f"Успешно привязана трансляция:\n{selected['title']}", parent=dialog)
                 dialog.destroy()
@@ -98,6 +161,13 @@ def select_broadcast_dialog(parent_card, platform: str, app_core):
             idx = sel[0]
             if idx < len(broadcasts):
                 selected = broadcasts[idx]
+                if selected.get("managed") is False:
+                    messagebox.showinfo(
+                        "Внешняя трансляция",
+                        "Внешние трансляции доступны только для привязки и просмотра.",
+                        parent=dialog,
+                    )
+                    return
                 edit_stream_dialog(dialog, platform, app_core, selected)
 
     btn_frame = ttk.Frame(dialog)
@@ -109,7 +179,7 @@ def select_broadcast_dialog(parent_card, platform: str, app_core):
     btn_edit = ttk.Button(btn_frame, text="✏️ Редактировать", command=edit_selected)
     btn_edit.pack(side="left", fill="x", expand=True, padx=2)
 
-    if platform.lower() in ("rutube", "youtube"):
+    if _platform_type(platform) in ("rutube", "youtube"):
         btn_create = ttk.Button(
             btn_frame,
             text="➕ Создать стрим",
@@ -125,6 +195,8 @@ def edit_stream_dialog(parent_dialog, platform: str, app_core, broadcast_item: d
     edit_win.geometry("460x520")
     edit_win.transient(parent_dialog)
     edit_win.grab_set()
+
+    _setup_dialog(edit_win)
 
     ttk.Label(edit_win, text="Название стрима:").pack(anchor="w", padx=15, pady=(15, 2))
     title_var = tk.StringVar(value=broadcast_item.get("title", ""))
@@ -142,7 +214,7 @@ def edit_stream_dialog(parent_dialog, platform: str, app_core, broadcast_item: d
         "Наука и Технологии (Science & Tech)": "28"
     }
 
-    if platform.lower() == "youtube":
+    if _platform_type(platform) == "youtube":
         combo_game = ttk.Combobox(edit_win, textvariable=game_var, values=list(yt_categories.keys()), state="readonly", width=42)
         combo_game.pack(fill="x", padx=15, pady=2)
         combo_game.current(0)
@@ -158,10 +230,10 @@ def edit_stream_dialog(parent_dialog, platform: str, app_core, broadcast_item: d
     privacy_var = tk.StringVar(value="public")
     adult_var = tk.BooleanVar(value=False)
 
-    if platform.lower() == "youtube":
+    if _platform_type(platform) == "youtube":
         ttk.Label(edit_win, text="Доступ:").pack(anchor="w", padx=15, pady=(10, 2))
         ttk.Combobox(edit_win, textvariable=privacy_var, values=["public", "unlisted", "private"], state="readonly", width=42).pack(fill="x", padx=15, pady=2)
-    elif platform.lower() == "rutube":
+    elif _platform_type(platform) == "rutube":
         ttk.Checkbutton(edit_win, text="Возрастное ограничение 18+", variable=adult_var).pack(anchor="w", padx=15, pady=(10, 2))
 
     ttk.Label(edit_win, text="Загрузить новую обложку (опционально):").pack(anchor="w", padx=15, pady=(10, 2))
@@ -189,7 +261,7 @@ def edit_stream_dialog(parent_dialog, platform: str, app_core, broadcast_item: d
         btn_save_edit.config(state="disabled")
         plugin = app_core.plugin_manager.get(platform)
         if plugin:
-            if platform.lower() == "youtube":
+            if _platform_type(platform) == "youtube":
                 cat_id = yt_categories.get(g, "20")
                 res = await plugin.edit_stream_details(broadcast_item["id"], title=t, category_id=cat_id, description=d, privacy=privacy_var.get())
             else:
@@ -222,6 +294,8 @@ def create_stream_dialog(parent_dialog, platform: str, app_core, initial_title="
     create_win.transient(parent_dialog)
     create_win.grab_set()
 
+    _setup_dialog(create_win)
+
     top_info_bar = ttk.Frame(create_win)
     top_info_bar.pack(fill="x", padx=15, pady=(12, 0))
 
@@ -244,7 +318,7 @@ def create_stream_dialog(parent_dialog, platform: str, app_core, initial_title="
         "Наука и Технологии (Science & Tech)": "28"
     }
 
-    if platform.lower() == "youtube":
+    if _platform_type(platform) == "youtube":
         combo_game_yt = ttk.Combobox(create_win, textvariable=game_var, values=list(yt_categories.keys()),
                                      state="readonly", width=42)
         combo_game_yt.pack(fill="x", padx=15, pady=2)
@@ -283,7 +357,7 @@ def create_stream_dialog(parent_dialog, platform: str, app_core, initial_title="
     adult_var = tk.BooleanVar(value=False)
     streams_list = []
 
-    if platform.lower() == "youtube":
+    if _platform_type(platform) == "youtube":
         ttk.Label(create_win, text="Ключ потока (liveStream):").pack(anchor="w", padx=15, pady=(10, 2))
         combo_stream = ttk.Combobox(create_win, textvariable=stream_id_var, state="readonly", width=42)
         combo_stream.pack(fill="x", padx=15, pady=2)
@@ -294,12 +368,23 @@ def create_stream_dialog(parent_dialog, platform: str, app_core, initial_title="
             plugin = app_core.plugin_manager.get(platform)
             if plugin:
                 streams_list = await plugin.get_live_streams()
-                if streams_list:
-                    combo_stream['values'] = [f"{s['title']} (Ключ: {s['stream_key'][:8]}...)" for s in
-                                              streams_list]
-                    combo_stream.current(0)
-                else:
-                    combo_stream.set("Потоки не найдены (создадим новый)")
+                try:
+                    if not combo_stream.winfo_exists():
+                        return
+                    if streams_list:
+                        # Do NOT display stream keys in the UI for privacy/security
+                        combo_stream['values'] = [s.get('title', 'Без названия') for s in streams_list]
+                        try:
+                            combo_stream.current(0)
+                        except tk.TclError:
+                            pass
+                    else:
+                        try:
+                            combo_stream.set("Потоки не найдены (создадим новый)")
+                        except tk.TclError:
+                            pass
+                except tk.TclError:
+                    return
 
         asyncio.create_task(load_streams())
 
@@ -311,7 +396,7 @@ def create_stream_dialog(parent_dialog, platform: str, app_core, initial_title="
 
         ttk.Checkbutton(create_win, text="Включить двойной стрим (Шортс формат)", variable=shorts_var).pack(
             anchor="w", padx=15, pady=(12, 2))
-    elif platform.lower() == "rutube":
+    elif _platform_type(platform) == "rutube":
         ttk.Checkbutton(create_win, text="Возрастное ограничение 18+", variable=adult_var).pack(
             anchor="w", padx=15, pady=(12, 2))
 
@@ -319,26 +404,39 @@ def create_stream_dialog(parent_dialog, platform: str, app_core, initial_title="
         plugin = app_core.plugin_manager.get(platform)
         if plugin and hasattr(plugin, "get_last_stream_settings"):
             last_cfg = await plugin.get_last_stream_settings()
-            if last_cfg.get("found"):
-                if last_cfg.get("title"):
-                    title_var.set(last_cfg["title"])
-                if last_cfg.get("description"):
-                    desc_var.set(last_cfg["description"])
+            try:
+                if not create_win.winfo_exists():
+                    return
+                if last_cfg.get("found"):
+                    if last_cfg.get("title"):
+                        title_var.set(last_cfg["title"])
+                    if last_cfg.get("description"):
+                        desc_var.set(last_cfg["description"])
 
-                if platform.lower() == "youtube":
-                    cat_id = str(last_cfg.get("category_id", "20"))
-                    for k, v in yt_categories.items():
-                        if v == cat_id:
-                            game_var.set(k)
-                            break
-                    if last_cfg.get("latency"):
-                        latency_var.set(last_cfg["latency"])
-                elif platform.lower() == "rutube":
-                    adult_var.set(last_cfg.get("is_adult", False))
+                    if _platform_type(platform) == "youtube":
+                        cat_id = str(last_cfg.get("category_id", "20"))
+                        for k, v in yt_categories.items():
+                            if v == cat_id:
+                                game_var.set(k)
+                                break
+                        if last_cfg.get("latency"):
+                            latency_var.set(last_cfg["latency"])
+                    elif _platform_type(platform) == "rutube":
+                        adult_var.set(last_cfg.get("is_adult", False))
 
-                lbl_copy_status.config(text="✅ Прошлый сеттинг успешно скопирован!")
-            else:
-                lbl_copy_status.config(text="ℹ️ Прошлые трансляции не найдены")
+                    try:
+                        if lbl_copy_status.winfo_exists():
+                            lbl_copy_status.config(text="✅ Прошлый сеттинг успешно скопирован!")
+                    except tk.TclError:
+                        pass
+                else:
+                    try:
+                        if lbl_copy_status.winfo_exists():
+                            lbl_copy_status.config(text="ℹ️ Прошлые трансляции не найдены")
+                    except tk.TclError:
+                        pass
+            except tk.TclError:
+                return
 
     btn_copy = ttk.Button(top_info_bar, text="📋 Скопировать прошлый стрим", command=lambda: asyncio.create_task(copy_last_stream_settings()))
     btn_copy.pack(side="right")
@@ -358,13 +456,13 @@ def create_stream_dialog(parent_dialog, platform: str, app_core, initial_title="
         plugin = app_core.plugin_manager.get(platform)
         if plugin:
             selected_stream_id = None
-            if platform.lower() == "youtube":
+            if _platform_type(platform) == "youtube":
                 g = yt_categories.get(g, "20")
                 sel_idx = combo_stream.current()
                 if sel_idx >= 0 and sel_idx < len(streams_list):
                     selected_stream_id = streams_list[sel_idx]["id"]
 
-            if platform.lower() == "youtube":
+            if _platform_type(platform) == "youtube":
                 res = await plugin.create_stream(
                     title=t,
                     game=g,
@@ -377,16 +475,11 @@ def create_stream_dialog(parent_dialog, platform: str, app_core, initial_title="
                 res = await plugin.create_stream(title=t, game=g, description=d, is_adult=adult_var.get())
 
             if res.get("success"):
-                if platform.lower() == "youtube":
-                    from app.auth.token_store import get_token, set_token
-                    tok = get_token("youtube") or {}
-                    tok["broadcast_id"] = res["broadcast_id"]
-                    set_token("youtube", tok)
-                elif platform.lower() == "rutube":
-                    new_config = copy.deepcopy(app_core.config)
-                    platform_cfg = new_config.setdefault("platforms", {}).setdefault("rutube", {})
-                    platform_cfg["broadcast_id"] = res["broadcast_id"]
-                    app_core.update_app_config(new_config)
+                if _platform_type(platform) == "youtube":
+                    plugin.select_broadcast(res["broadcast_id"])
+                    _save_instance_broadcast_id(app_core, platform, res["broadcast_id"])
+                elif _platform_type(platform) == "rutube":
+                    _save_instance_broadcast_id(app_core, platform, res["broadcast_id"])
 
                 tp = thumb_path_var.get().strip()
                 if tp:

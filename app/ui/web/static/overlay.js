@@ -61,11 +61,9 @@ function connectWebSocket() {
         wsUrl += (wsUrl.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(token);
     }
 
-    console.log("[StreamTail Overlay] Подключение к сокету:", wsUrl);
     ws = new WebSocket(wsUrl);
 
     ws.onopen = function() {
-        console.log("StreamTail Overlay: WebSocket сокет успешно подключен.");
         if (reconnectTimer) {
             clearTimeout(reconnectTimer);
             reconnectTimer = null;
@@ -82,12 +80,10 @@ function connectWebSocket() {
     };
 
     ws.onclose = function() {
-        console.warn("StreamTail Overlay: Соединение закрыто. Повторная попытка через 3 секунды...");
         scheduleReconnect();
     };
 
-    ws.onerror = function(err) {
-        console.error("StreamTail Overlay: Ошибка сокета:", err);
+    ws.onerror = function() {
         try { ws.close(); } catch(e) {}
     };
 }
@@ -101,21 +97,31 @@ function scheduleReconnect() {
     }
 }
 
+function overlayMessageId(platform, messageId) {
+    return platform ? `msg-${encodeURIComponent(platform)}-${encodeURIComponent(messageId)}` : `msg-${messageId}`;
+}
+
+function overlayAuthorClass(platform, author) {
+    const safePart = value => encodeURIComponent(String(value || "").toLowerCase());
+    return `author-${safePart(platform)}-${safePart(author)}`;
+}
+
 function handleOverlayMessage(data) {
     if (data.action === "update_id") {
-        const el = document.getElementById("msg-" + data.old_id);
-        if (el) el.id = "msg-" + data.new_id;
+        const oldId = overlayMessageId(data.platform, data.old_id);
+        const el = document.getElementById(oldId);
+        if (el) el.id = overlayMessageId(data.platform, data.new_id);
         return;
     }
 
     if (data.action === "delete") {
-        const el = document.getElementById("msg-" + data.msg_id);
+        const el = document.getElementById(overlayMessageId(data.platform, data.msg_id));
         if (el) markDeleted(el);
         return;
     }
 
     if (data.action === "ban_user") {
-        const authorClass = "author-" + data.username.toLowerCase();
+        const authorClass = overlayAuthorClass(data.platform, data.username);
         const elements = document.getElementsByClassName(authorClass);
         for (let el of elements) {
             markDeleted(el);
@@ -124,20 +130,22 @@ function handleOverlayMessage(data) {
     }
 
     const msg = data;
-    if (msg.is_history || !msg.id || document.getElementById("msg-" + msg.id)) {
+    if (msg.is_history || msg.hide_from_overlay || !msg.id || document.getElementById(overlayMessageId(msg.platform, msg.id))) {
         return;
     }
 
     const box = document.createElement("div");
-    box.id = "msg-" + msg.id;
+    box.id = overlayMessageId(msg.platform, msg.id);
 
-    const platformKey = (msg.platform || "sys").toLowerCase();
+    const platformId = (msg.platform || "sys").toLowerCase();
+    const platformKey = platformId.split("__", 1)[0];
     const authorName = msg.author ? msg.author.name : 'Аноним';
-    const authorClass = "author-" + authorName.toLowerCase().replace(/[^a-z0-9_-]/g, "");
+    const authorClass = overlayAuthorClass(platformId, authorName);
 
     box.className = `message-box platform-${platformKey} ${authorClass}`;
 
-    const platformIconHtml = PLATFORM_ICONS[platformKey] || `<span style="font-size:10px; opacity:0.6;">[${platformKey}]</span>`;
+    const platformIconHtml = PLATFORM_ICONS[platformKey]
+        || `<svg class="platform-icon" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm1 15h-2v-2h2zm0-4h-2V7h2z"/></svg>`;
 
     let badgesHtml = "";
     if (msg.author && Array.isArray(msg.author.badges)) {
@@ -148,18 +156,27 @@ function handleOverlayMessage(data) {
         });
     }
 
-    const authorColor = AUTHOR_COLORS[platformKey] || "#89b4fa";
+    const configuredColor = /^#[0-9a-fA-F]{6}$/.test(msg.platform_color || "") ? msg.platform_color : "";
+    const authorColor = "#f5f5f7";
+    const channelHtml = msg.channel_label
+        ? `<span class="channel-label" title="${escapeHTML(msg.channel_label)}">${escapeHTML(msg.channel_label)}</span>`
+        : "";
 
     box.innerHTML = `
         <div>
             <span class="message-header">
                 ${platformIconHtml}
+                ${channelHtml}
                 ${badgesHtml ? `<span class="badges-wrapper">${badgesHtml}</span>` : ""}
                 <span class="author-name" style="color: ${authorColor}">${escapeHTML(authorName)}</span>:
             </span>
             <span class="text-content">${formatMessageText(msg.text)}</span>
         </div>
     `;
+    if (msg.platform_color && /^#[0-9a-fA-F]{6}$/.test(msg.platform_color)) {
+        box.style.borderLeftColor = msg.platform_color;
+        box.querySelector(".platform-icon")?.style.setProperty("color", msg.platform_color);
+    }
 
     container.appendChild(box);
 
@@ -208,7 +225,7 @@ function formatMessageText(str) {
     const imgTokens = [];
     let cleanStr = str.replace(/<img\s+[^>]*>/gi, function(match) {
         const token = `___EMOTE_TOKEN_${imgTokens.length}___`;
-        imgTokens.push(match);
+        imgTokens.push(sanitizeEmoteTag(match));
         return token;
     });
 
@@ -233,6 +250,29 @@ function formatMessageText(str) {
     });
 
     return html;
+}
+
+function sanitizeEmoteTag(tag) {
+    const allowedDomains = [
+        "static-cdn.jtvnw.net", "cdn.7tv.app", "cdn.betterttv.net",
+        "cdn.frankerfacez.com", "static.frankerfacez.com", "static.goodgame.ru",
+        "live.vkvideo.ru", "vkuserlive.ru", "userapi.com", "vk.com",
+        "ytimg.com", "googleusercontent.com", "ggpht.com"
+    ];
+    const src = tag.match(/\bsrc\s*=\s*["']([^"']+)["']/i)?.[1]?.replace(/&amp;/g, "&");
+    if (!src) return escapeHTML(tag);
+    try {
+        const url = new URL(src, window.location.href);
+        const hostname = url.hostname.toLowerCase();
+        if (url.protocol !== "https:" || !allowedDomains.some(
+            domain => hostname === domain || hostname.endsWith(`.${domain}`)
+        )) return escapeHTML(tag);
+        const alt = tag.match(/\balt\s*=\s*["']([^"']*)["']/i)?.[1] || "";
+        const title = tag.match(/\btitle\s*=\s*["']([^"']*)["']/i)?.[1] || alt;
+        return `<img class="chat-emote" src="${escapeHTML(src)}" alt="${escapeHTML(alt)}" title="${escapeHTML(title)}" loading="lazy" referrerpolicy="no-referrer">`;
+    } catch {
+        return escapeHTML(tag);
+    }
 }
 
 function escapeHTML(str) {

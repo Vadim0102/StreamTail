@@ -1,15 +1,23 @@
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
-from typing import Any
-from PIL import Image, ImageDraw, ImageTk
+from typing import Any, TYPE_CHECKING
+from PIL import Image, ImageDraw
+
+if TYPE_CHECKING:
+    from PIL import ImageTk
 
 
 class BasePlugin(ABC):
     """Базовый абстрактный класс плагина интеграции с вещательной платформой."""
 
+    local_chat_echo_required = False
+
     def __init__(self, config: dict[str, Any] | None = None) -> None:
         self.enabled: bool = False
         self.config: dict[str, Any] = config or {}
         self.name: str = self.__class__.__name__.replace("Plugin", "")
+        self.instance_id: str = self.name.lower()
         self._cached_photo_icon: ImageTk.PhotoImage | None = None
 
     def enable(self) -> None:
@@ -29,6 +37,8 @@ class BasePlugin(ABC):
         """Потокобезопасно кэширует и возвращает PhotoImage для Tkinter."""
         if self._cached_photo_icon is None:
             try:
+                from PIL import ImageTk
+
                 img = self.get_icon_image()
                 if img:
                     self._cached_photo_icon = ImageTk.PhotoImage(img)

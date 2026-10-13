@@ -16,6 +16,7 @@ def load_config() -> dict:
         },
         "tts": {
             "enabled": False,
+            "provider": "edge",
             "voice": "ru-RU-DmitryNeural",
             "rate": "+0%",
             "volume": "+0%",
@@ -26,20 +27,21 @@ def load_config() -> dict:
             "max_queue": 10,
             "skip_bots": True,
             "skip_commands": True,
+            "command_prefixes": "!./?$#",
             "skip_duplicates": True,
             "duplicate_cooldown": 15,
             "blacklisted_users": "Nightbot, StreamElements, Moobot, WizeBot, Fossabot",
             "ignored_users": [],  # Автосохраняемый второй список игнорирования ПКМ
             "regex_filter": "",
-            "platforms": {
-                "twitch": True,
-                "youtube": True,
-                "livevk": True,
-                "kick": True,
-                "goodgame": True,
-                "rutube": True
-            }
-        }
+            "command_prefixes": "!./?$#",
+            "platforms": {},
+            "platform_providers": {},
+            "platform_voices": {},
+        },
+        "overlay": {
+            "hide_commands": False,
+            "command_prefixes": "!./?$#"
+        },
     }
 
     profiles = db.get_setting("profiles")

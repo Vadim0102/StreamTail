@@ -1,5 +1,6 @@
 import asyncio
 import time
+from collections import OrderedDict
 import httpx
 from app.core.schemas import ChatMessage, ChatAuthor
 from app.utils import http_client
@@ -13,7 +14,9 @@ class RutubeChatClient:
         self._task = None
         self._running = False
         self._last_timestamp = "0"
-        self._processed_msg_ids = set()
+        # Скользящее окно OrderedDict вместо set с полным сбросом
+        self._processed_msg_ids = OrderedDict()
+        self._max_processed_ids = 1000
 
     async def start(self):
         if self._running:
@@ -57,7 +60,9 @@ class RutubeChatClient:
                     msg_id = data.get("id")
                     if msg_id:
                         self.plugin._last_real_id = str(msg_id)
-                        self._processed_msg_ids.add(str(msg_id))
+                        self._processed_msg_ids[str(msg_id)] = True
+                        if len(self._processed_msg_ids) > self._max_processed_ids:
+                            self._processed_msg_ids.popitem(last=False)
                     return True
                 else:
                     logger.error(
@@ -107,14 +112,6 @@ class RutubeChatClient:
             except asyncio.CancelledError:
                 break
             except (httpx.RemoteProtocolError, httpx.ReadError, httpx.NetworkError, httpx.TimeoutException, httpx.HTTPError) as e:
-                # Раньше здесь был фиксированный sleep(2) без учёта backoff.wait() —
-                # при затяжном сбое на стороне RUTUBE (или сети) это превращалось
-                # в бесконечный цикл опроса раз в ~2-5 секунд часами напролёт
-                # (см. логи: сотни подряд идущих "сетевое переподключение" без
-                # роста интервала), что только усугубляло ситуацию лишней нагрузкой
-                # на и без того недоступный сервер. Теперь используется тот же
-                # экспоненциальный backoff, что и для прочих ошибок, с сбросом
-                # после первого успешного опроса.
                 logger.debug(
                     f"RUTUBE Chat: сетевое переподключение (сброс соединения сервером): {e!r}. "
                     f"Реконнект через {backoff.current}с..."
@@ -137,6 +134,11 @@ class RutubeChatClient:
                 resp = await client.get(url, headers=self.plugin.headers, params=params)
                 if resp.status_code == 200:
                     data = resp.json()
+                    try:
+                        from app.utils import raw_log
+                        raw_log.write_raw("rutube", data, event="history_fetch", redact=True)
+                    except Exception:
+                        pass
                     self._last_timestamp = str(data.get("timestamp") or "0")
                     results = data.get("results", []) or []
                     self._process_results(results, is_history=True)
@@ -146,7 +148,7 @@ class RutubeChatClient:
             from app.core.service_container import container
             bus = container.get("event_bus")
             if bus:
-                bus.emit("chat.history_loaded", {"platform": "rutube"})
+                bus.emit("chat.history_loaded", {"platform": self.plugin.instance_id})
 
     async def _poll_chat(self, broadcast_id: str):
         url = f"https://rutube.ru/api/chat/{broadcast_id}"
@@ -160,6 +162,11 @@ class RutubeChatClient:
             resp = await client.get(url, headers=self.plugin.headers, params=params)
             if resp.status_code == 200:
                 data = resp.json()
+                try:
+                    from app.utils import raw_log
+                    raw_log.write_raw("rutube", data, event="poll", redact=True)
+                except Exception:
+                    pass
                 new_ts = data.get("timestamp")
                 if new_ts and new_ts != "0":
                     self._last_timestamp = str(new_ts)
@@ -185,9 +192,9 @@ class RutubeChatClient:
             if not msg_id or msg_id in self._processed_msg_ids:
                 continue
 
-            self._processed_msg_ids.add(msg_id)
-            if len(self._processed_msg_ids) > 1000:
-                self._processed_msg_ids.clear()
+            self._processed_msg_ids[msg_id] = True
+            if len(self._processed_msg_ids) > self._max_processed_ids:
+                self._processed_msg_ids.popitem(last=False)
 
             text = payload.get("text", "").strip()
             if not text:
@@ -224,7 +231,7 @@ class RutubeChatClient:
 
             chat_msg = ChatMessage(
                 id=msg_id,
-                platform="rutube",
+                platform=self.plugin.instance_id,
                 author=author,
                 text=text,
                 timestamp=timestamp,

@@ -1,6 +1,8 @@
 import asyncio
 import time
 import traceback
+import json
+from pathlib import Path
 from collections import OrderedDict
 from typing import Any
 
@@ -8,6 +10,7 @@ from app.core.event_bus import EventBus, EventType
 from app.core.plugin_manager import PluginManager
 from app.core.schemas import ChatAuthor, ChatMessage
 from app.utils.logger import logger
+from app.utils.paths import get_app_data_dir
 
 
 class ChatService:
@@ -18,6 +21,57 @@ class ChatService:
         self._max_cache_size = 1000
 
         self.event_bus.subscribe(EventType.CHAT_MESSAGE_RECEIVED, self._on_message_received)
+
+        # Initialize raw chat log file (writes JSON lines). Exclude sensitive fields when possible.
+        try:
+            logs_dir = get_app_data_dir() / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            import time
+            run_id = time.strftime("%Y%m%d_%H%M%S")
+            # This file contains the parsed/chat message view (ndjson per message)
+            self._raw_chat_log_path = logs_dir / f"chat_parsed_{run_id}.ndjson"
+        except Exception as e:
+            logger.error(f"ChatService: не удалось инициализировать путь для raw лога чата: {e!r}")
+            self._raw_chat_log_path = None
+
+    def _sanitize_for_log(self, obj):
+        """Recursively sanitize a data structure by redacting sensitive keys.
+        Known sensitive key substrings: token, secret, key, cookie, auth, session, password, perm_key, stream_key, access_token, refresh_token, email
+        """
+        sensitive_subs = ("token", "secret", "key", "cookie", "auth", "session", "password", "perm_key", "stream_key", "access_token", "refresh_token", "email")
+        if isinstance(obj, dict):
+            out = {}
+            for k, v in obj.items():
+                kl = str(k).lower()
+                if any(sub in kl for sub in sensitive_subs):
+                    out[k] = "<REDACTED>"
+                else:
+                    out[k] = self._sanitize_for_log(v)
+            return out
+        elif isinstance(obj, list):
+            return [self._sanitize_for_log(x) for x in obj]
+        else:
+            # primitive
+            return obj
+
+    def _write_raw_chat(self, data: dict[str, Any]) -> None:
+        """Write a JSON line to raw chat log with minimal sanitization. Non-blocking best-effort.
+        """
+        if not getattr(self, "_raw_chat_log_path", None):
+            return
+        try:
+            safe = self._sanitize_for_log(data)
+            # annotate as history if present
+            is_hist = bool(safe.get("is_history"))
+            line = {
+                "ts": int(time.time() * 1000),
+                "is_history": is_hist,
+                "data": safe
+            }
+            with open(self._raw_chat_log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(line, ensure_ascii=False) + "\n")
+        except Exception as e:
+            logger.debug(f"ChatService: не удалось записать raw лог чата: {e!r}")
 
     def is_duplicate(self, msg_id: str) -> bool:
         if not msg_id:
@@ -31,8 +85,15 @@ class ChatService:
         return False
 
     async def _on_message_received(self, data: dict[str, Any]) -> None:
+        # write raw data (best-effort), before any processing
+        try:
+            self._write_raw_chat(data)
+        except Exception:
+            pass
+
         msg_id = data.get("id")
-        if msg_id and self.is_duplicate(msg_id):
+        message_key = f"{data.get('platform', '')}:{msg_id}"
+        if msg_id and self.is_duplicate(message_key):
             return
 
         text = data.get("text", "")
@@ -116,36 +177,44 @@ class ChatService:
     async def _echo_locally(self, platform: str, text: str) -> None:
         try:
             platform = platform.lower()
-            author_name = "Вы"
             plugin = self.plugin_manager.get(platform)
+            if not plugin or not plugin.local_chat_echo_required:
+                return
 
-            if plugin and hasattr(plugin, "_fetch_user_login"):
+            msg_id = f"echo_{platform}_{int(time.time() * 1000)}"
+            if hasattr(plugin, "register_sent_echo"):
+                plugin.register_sent_echo(msg_id, text)
+
+            author_name = "Вы"
+
+            login_fetcher = getattr(plugin, "_fetch_auth_user_login", None)
+            if not callable(login_fetcher):
+                login_fetcher = getattr(plugin, "_fetch_user_login", None)
+            if callable(login_fetcher):
                 try:
-                    login = await plugin._fetch_user_login()
+                    login = await login_fetcher()
                     if login:
                         author_name = login.lstrip("@")
                 except Exception as ex:
                     logger.debug(f"ChatService: Не удалось определить login для локального эха: {ex!r}")
 
-            msg_id = f"echo_{platform}_{int(time.time() * 1000)}"
+            channel_slug = str(getattr(plugin, "channel_slug", "") or "").lower()
+            is_owner = not channel_slug or author_name.lower() == channel_slug
             echo_msg = ChatMessage(
                 id=msg_id,
                 platform=platform,
                 author=ChatAuthor(
                     id="local_broadcaster",
                     name=author_name,
-                    is_owner=True,
+                    is_owner=is_owner,
                     is_mod=True,
-                    badges=["owner"],
+                    badges=["owner", "moderator"] if is_owner else ["moderator"],
                 ),
                 text=text,
                 timestamp=int(time.time() * 1000),
             )
 
             self.event_bus.emit(EventType.CHAT_MESSAGE_RECEIVED, echo_msg.to_dict())
-
-            if plugin and hasattr(plugin, "register_sent_echo"):
-                plugin.register_sent_echo(msg_id)
 
         except Exception as e:
             logger.error(f"ChatService: Ошибка локального эха: {e!r}\n{traceback.format_exc()}")

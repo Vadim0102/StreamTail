@@ -13,6 +13,8 @@ from app.core.schemas import ChatMessage, ChatAuthor
 from app.utils import http_client, token_parser
 from app.utils.reconnect import ReconnectBackoff
 from app.utils.logger import logger
+from app.utils import raw_log
+
 
 KICK_EMOTE_REGEX = re.compile(r'\[emote:(\d+):([^\]]+)\]', re.IGNORECASE)
 PUSHER_APP_KEY = "32cbd69e4b950bf97679"
@@ -583,7 +585,7 @@ class KickChatClient:
                         from app.core.service_container import container
                         bus = container.get("event_bus")
                         if bus:
-                            bus.emit("chat.history_loaded", {"platform": "kick"})
+                            bus.emit("chat.history_loaded", {"platform": self.plugin.instance_id})
 
                     elif event == "pusher:ping":
                         await ws.send(json.dumps({"event": "pusher:pong", "data": {}}))
@@ -608,6 +610,12 @@ class KickChatClient:
             return
 
         try:
+            # record raw payload
+            try:
+                raw_log.write_raw("kick", raw_data, event="ws_message", redact=True)
+            except Exception:
+                pass
+
             if isinstance(raw_data, str):
                 msg_obj = json.loads(raw_data)
             else:
@@ -684,7 +692,7 @@ class KickChatClient:
 
             chat_msg = ChatMessage(
                 id=msg_id,
-                platform="kick",
+                platform=self.plugin.instance_id,
                 author=author,
                 text=content,
                 timestamp=timestamp,

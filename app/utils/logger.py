@@ -63,10 +63,48 @@ if sys.stdout is not None and hasattr(sys.stdout, "write"):
     except Exception:
         pass
 
-# Настройка записи логов в файл внутри директории AppData
+# Архивирование старых логов при запуске и per-run файл логов
 try:
-    log_file = get_app_data_dir() / "logs" / "streamtail.log"
-    log_file.parent.mkdir(parents=True, exist_ok=True)
+    logs_dir = get_app_data_dir() / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    # Archive existing files (except archive dir) into a single zip with timestamp
+    try:
+        archive_dir = logs_dir / "archive"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        # collect files in logs_dir and nested raw/ directory for archival
+        existing = []
+        for p in logs_dir.iterdir():
+            if p.is_file():
+                existing.append(p)
+            elif p.is_dir() and p.name == 'raw':
+                for sub in p.rglob('*'):
+                    if sub.is_file():
+                        existing.append(sub)
+        if existing:
+            import zipfile, datetime
+            ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            archive_path = archive_dir / f"logs_archive_{ts}.zip"
+            with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for p in existing:
+                    try:
+                        # store with relative path inside archive for clarity
+                        rel = p.relative_to(logs_dir)
+                        zf.write(p, arcname=str(rel))
+                    except Exception:
+                        pass
+            # remove originals after archival
+            for p in existing:
+                try:
+                    p.unlink()
+                except Exception:
+                    pass
+    except Exception as e:
+        logger.debug(f"logger: failed to archive old logs: {e!r}")
+
+    # Per-run main app log file
+    import time
+    run_id = time.strftime("%Y%m%d_%H%M%S")
+    log_file = logs_dir / f"streamtail_{run_id}.log"
     logger.add(
         str(log_file),
         rotation="5 MB",

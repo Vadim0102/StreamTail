@@ -12,9 +12,25 @@ def is_cookie_format(text: str) -> bool:
 
 def parse_netscape_cookie_file(text: str) -> str:
     """
-    Преобразует многострочный Netscape cookie файл в единую плоскую HTTP-строку кук [1].
-    Игнорирует комментарии и корректно разбирает табы и пробелы.
+    Преобразует Netscape cookie dump в единую плоскую HTTP-строку кук.
+    Поддерживает файлы, у которых переносы строк заменились пробелами.
     """
+    if "\n" not in text and "\t" in text:
+        row_pattern = re.compile(
+            r"(?<!\S)(?:#HttpOnly_)?\.?[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,}"
+            r"\t(?:TRUE|FALSE)\t[^\t]*\t(?:TRUE|FALSE)\t\d+\t"
+            r"(?P<name>[^\t\s]+)\t(?P<value>.*?)"
+            r"(?=(?:\s+)(?:#HttpOnly_)?\.?[A-Za-z0-9][A-Za-z0-9.-]*"
+            r"\.[A-Za-z]{2,}\t(?:TRUE|FALSE)\t|$)",
+            re.IGNORECASE,
+        )
+        flattened_pairs = [
+            f"{match.group('name')}={match.group('value').strip()}"
+            for match in row_pattern.finditer(text)
+        ]
+        if flattened_pairs:
+            return "; ".join(flattened_pairs)
+
     cookie_pairs = []
     for line in text.splitlines():
         line = line.strip()
@@ -43,8 +59,8 @@ def parse_any_cookie_format(raw_input: str) -> str:
     if not raw_input:
         return ""
 
-    # Если есть переносы строк, это однозначно файл кук (Netscape/Header text) [1]
-    if "\n" in raw_input:
+    # Netscape dumps may be flattened into one line while retaining tab separators.
+    if "\n" in raw_input or "\t" in raw_input:
         parsed_netscape = parse_netscape_cookie_file(raw_input)
         if parsed_netscape:
             return parsed_netscape

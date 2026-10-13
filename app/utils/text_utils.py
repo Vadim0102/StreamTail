@@ -4,6 +4,23 @@ import urllib.parse
 URL_REGEX = re.compile(r'https?://[^\s<>"]+', re.IGNORECASE)
 
 
+def is_chat_command(text: str, prefixes: str | list[str] | tuple[str, ...]) -> bool:
+    value = (text or "").lstrip()
+    if not value:
+        return False
+    if isinstance(prefixes, str):
+        candidates = (
+            [part.strip() for part in prefixes.split(",") if part.strip()]
+            if "," in prefixes
+            else list(prefixes)
+        )
+    elif isinstance(prefixes, (list, tuple)):
+        candidates = [str(prefix) for prefix in prefixes if prefix]
+    else:
+        candidates = list(str(prefixes or ""))
+    return any(value.startswith(prefix) for prefix in candidates)
+
+
 def clean_redirect_links(text: str) -> str:
     """
     Автоматически извлекает оригинальные целевые URL из ссылок-редиректов

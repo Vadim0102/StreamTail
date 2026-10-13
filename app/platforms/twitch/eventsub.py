@@ -109,48 +109,73 @@ class TwitchEventSubClient:
             await self._parse_and_emit_event(event_type, event_data)
 
     async def _subscribe_all(self):
-        if not self._session_id:
+        # Захватываем session_id локально: если за время подписки сокет успеет
+        # переподключиться, self._session_id сменится на новый, а старая
+        # сессия у Twitch уже перестанет существовать — использовать её дальше
+        # бессмысленно (см. session_guard ниже).
+        session_id = self._session_id
+        if not session_id:
             return
 
-        # Список необходимых real-time событий Twitch
+        # Twitch закрывает EventSub-сокет с кодом 4003 ("connection unused"),
+        # если для сессии не зарегистрировано ни одной подписки в течение 10с.
+        # Раньше три подписки отправлялись ПОСЛЕДОВАТЕЛЬНО отдельными HTTP-
+        # запросами — на медленном/проксированном соединении (см. лог, много
+        # ConnectError/ConnectTimeout) это легко съедало все 10с, Twitch успевал
+        # закрыть сокет, и оставшиеся запросы падали с 400
+        # "websocket transport session does not exist or has already
+        # disconnected". Отправляем все подписки параллельно и ограничиваем
+        # каждую разумным таймаутом, чтобы уложиться в окно Twitch.
         subscriptions = [
             {"type": "stream.online", "version": "1"},
             {"type": "stream.offline", "version": "1"},
             {"type": "channel.update", "version": "2"}
         ]
 
-        async with http_client.create_client() as client:
-            headers = {
-                "Client-Id": self.plugin.token_data.get("client_id", self.plugin.client_id),
-                "Authorization": f"Bearer {self.plugin.token}",
-                "Content-Type": "application/json"
-            }
+        headers = {
+            "Client-Id": self.plugin.token_data.get("client_id", self.plugin.client_id),
+            "Authorization": f"Bearer {self.plugin.token}",
+            "Content-Type": "application/json"
+        }
 
-            for sub in subscriptions:
-                payload = {
-                    "type": sub["type"],
-                    "version": sub["version"],
-                    "condition": {
-                        "broadcaster_user_id": str(self.plugin.broadcaster_id)
-                    },
-                    "transport": {
-                        "method": "websocket",
-                        "session_id": self._session_id
-                    }
+        async def _subscribe_one(client, sub):
+            # Сессия уже сменилась (сокет успел переподключиться) — эта
+            # подписка всё равно будет отклонена Twitch, не тратим на неё время.
+            if self._session_id != session_id:
+                return
+            payload = {
+                "type": sub["type"],
+                "version": sub["version"],
+                "condition": {
+                    "broadcaster_user_id": str(self.plugin.broadcaster_id)
+                },
+                "transport": {
+                    "method": "websocket",
+                    "session_id": session_id
                 }
-                try:
-                    resp = await client.post(
-                        "https://api.twitch.tv/helix/eventsub/subscriptions",
-                        headers=headers,
-                        json=payload
+            }
+            try:
+                resp = await client.post(
+                    "https://api.twitch.tv/helix/eventsub/subscriptions",
+                    headers=headers,
+                    json=payload
+                )
+                if resp.status_code in (200, 201, 202):
+                    logger.debug(f"Twitch EventSub: подписка на {sub['type']} успешно зарегистрирована")
+                elif self._session_id != session_id:
+                    # Сессия сменилась пока ждали ответ — 400 здесь ожидаем и не показателен.
+                    logger.debug(
+                        f"Twitch EventSub: подписка на {sub['type']} отклонена ({resp.status_code}) "
+                        "для уже закрытой сессии, реконнект уже произошёл."
                     )
-                    if resp.status_code in (200, 201, 202):
-                        logger.debug(f"Twitch EventSub: подписка на {sub['type']} успешно зарегистрирована")
-                    else:
-                        logger.error(
-                            f"Twitch EventSub: ошибка регистрации {sub['type']} ({resp.status_code}): {resp.text}")
-                except Exception as e:
-                    logger.error(f"Twitch EventSub: исключение при регистрации подписки {sub['type']}: {e!r}")
+                else:
+                    logger.error(
+                        f"Twitch EventSub: ошибка регистрации {sub['type']} ({resp.status_code}): {resp.text}")
+            except Exception as e:
+                logger.error(f"Twitch EventSub: исключение при регистрации подписки {sub['type']}: {e!r}")
+
+        async with http_client.create_client(timeout=8.0) as client:
+            await asyncio.gather(*(_subscribe_one(client, sub) for sub in subscriptions))
 
     async def _parse_and_emit_event(self, event_type: str, event: dict):
         from app.core.service_container import container

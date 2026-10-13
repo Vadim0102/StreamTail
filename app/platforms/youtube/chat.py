@@ -9,6 +9,9 @@ from collections import OrderedDict
 from app.core.schemas import ChatMessage, ChatAuthor
 from app.utils import http_client
 from app.utils.logger import logger
+from app.utils import raw_log
+from app.platforms.youtube.api_quota import quota_error
+
 
 
 def _extract_youtube_message_text(c, emotes_cache: dict = None) -> str:
@@ -71,7 +74,28 @@ class YouTubeChatClient:
         self._youtube_emotes_cache = {}
         self._processed_msg_ids = OrderedDict()
         self._processed_content_keys = OrderedDict()
+        self._sent_echoes = OrderedDict()
         self._max_processed_ids = 1000
+
+    @staticmethod
+    def _normalize_text(text: str) -> str:
+        clean = re.sub(r'<img[^>]*alt="([^"]*)"[^>]*>', r"\1", text or "")
+        clean = re.sub(r"<[^>]*>", "", clean)
+        return re.sub(r"\s+", " ", clean).strip().casefold()
+
+    def register_sent_message(self, text: str) -> None:
+        key = self._normalize_text(text)
+        if key:
+            self._sent_echoes[key] = time.monotonic()
+            self._sent_echoes.move_to_end(key)
+            while len(self._sent_echoes) > 50:
+                self._sent_echoes.popitem(last=False)
+
+    def _is_broadcast_owner(self, author_id: str, reported_owner: bool) -> bool:
+        broadcast_owner_id = getattr(self.plugin, "_broadcast_owner_id", "")
+        if broadcast_owner_id:
+            return bool(author_id and author_id == broadcast_owner_id)
+        return bool(reported_owner)
 
     async def start(self):
         if self._chat_running:
@@ -112,7 +136,8 @@ class YouTubeChatClient:
 
         # 2. Если по URL не нашли, запрашиваем активный стрим через API v3 (если есть токен)
         if self.plugin.token:
-            await self.plugin._ensure_token_valid()
+            if not await self.plugin._ensure_token_valid():
+                raise RuntimeError("YouTube OAuth token is invalid and could not be refreshed.")
             from app.auth.youtube_auth import _fetch_broadcast_id
             bid = await _fetch_broadcast_id(self.plugin.token)
             if bid and len(bid) == 11:
@@ -146,14 +171,15 @@ class YouTubeChatClient:
         from app.core.service_container import container
         bus = container.get("event_bus")
         if bus:
-            bus.emit("chat.history_loaded", {"platform": "youtube"})
+            bus.emit("chat.history_loaded", {"platform": self.plugin.instance_id})
 
     def _parse_api_message(self, item: dict, is_history: bool = False) -> ChatMessage | None:
         try:
             snippet = item.get("snippet", {})
             author_details = item.get("authorDetails", {})
 
-            is_owner = author_details.get("isChatOwner", False)
+            author_id = author_details.get("channelId", "")
+            is_owner = self._is_broadcast_owner(author_id, author_details.get("isChatOwner", False))
             is_mod = author_details.get("isChatModerator", False) or is_owner
             is_sub = author_details.get("isChatSponsor", False)
 
@@ -165,7 +191,6 @@ class YouTubeChatClient:
             if is_sub:
                 badges.append("subscriber")
 
-            author_id = author_details.get("channelId", "")
             author_name = author_details.get("displayName", "Anonymous")
 
             if author_name.startswith("@"):
@@ -203,7 +228,7 @@ class YouTubeChatClient:
 
             return ChatMessage(
                 id=msg_id,
-                platform="youtube",
+                platform=self.plugin.instance_id,
                 author=author,
                 text=msg_text,
                 timestamp=timestamp,
@@ -218,16 +243,12 @@ class YouTubeChatClient:
             author_obj = c.author
             badges_list = []
 
-            is_owner = getattr(author_obj, "isChatOwner", False)
+            author_id = getattr(author_obj, "channelId", "")
+            is_owner = self._is_broadcast_owner(author_id, getattr(author_obj, "isChatOwner", False))
             is_mod = getattr(author_obj, "isChatModerator", False) or is_owner
             is_sub = getattr(author_obj, "isChatSponsor", False)
 
             message_text = _extract_youtube_message_text(c, self._youtube_emotes_cache)
-
-            if is_owner and message_text in self.plugin._sent_messages_cache:
-                self.plugin._sent_messages_cache.remove(message_text)
-                logger.debug(f"YouTube Chat: отфильтровано дублирующее собственное сообщение: '{message_text}'")
-                return None
 
             if is_owner:
                 badges_list.append("owner")
@@ -236,7 +257,6 @@ class YouTubeChatClient:
             if is_sub:
                 badges_list.append("subscriber")
 
-            author_id = getattr(author_obj, "channelId", "")
             author_name = getattr(author_obj, "name", "Anonymous")
             if author_name.startswith("@"):
                 author_name = author_name[1:]
@@ -267,7 +287,7 @@ class YouTubeChatClient:
 
             return ChatMessage(
                 id=msg_id,
-                platform="youtube",
+                platform=self.plugin.instance_id,
                 author=author,
                 text=message_text,
                 timestamp=timestamp,
@@ -280,6 +300,17 @@ class YouTubeChatClient:
     def _emit_message(self, msg: ChatMessage):
         if not msg or not msg.id:
             return
+
+        broadcaster_name = str(self.plugin.token_data.get("broadcaster_name") or "").strip().casefold()
+        is_broadcaster = msg.author.is_owner or (
+            broadcaster_name and msg.author.name.strip().casefold() == broadcaster_name
+        )
+        if is_broadcaster:
+            normalized_text = self._normalize_text(msg.text)
+            sent_at = self._sent_echoes.get(normalized_text)
+            if sent_at is not None and time.monotonic() - sent_at <= 15:
+                logger.debug("YouTube Chat: отфильтрован серверный echo собственного сообщения.")
+                return
 
         # 1. Дедупликация по ID
         if msg.id in self._processed_msg_ids:
@@ -323,6 +354,7 @@ class YouTubeChatClient:
 
         while self._chat_running:
             broadcast_id = ""
+            resolve_retry_delay = 10
             try:
                 if self._main_loop and self._main_loop.is_running():
                     future = asyncio.run_coroutine_threadsafe(
@@ -331,12 +363,23 @@ class YouTubeChatClient:
                     broadcast_id = future.result(timeout=10)
             except Exception as ex:
                 logger.debug(f"YouTube Chat: ошибка _resolve_broadcast_id: {ex!r}")
+                if "quota" in str(ex).lower():
+                    resolve_retry_delay = 300
+                elif "401" in str(ex) or "oauth" in str(ex).lower():
+                    resolve_retry_delay = 60
 
             if not broadcast_id or len(broadcast_id) != 11:
                 self._pytchat_active = False
                 if failed_attempts == 0 or failed_attempts % 12 == 0:
-                    logger.debug("YouTube Chat: не удалось определить 11-значный video_id трансляции. Повтор через 10с...")
+                    logger.debug(
+                        f"YouTube Chat: не удалось определить 11-значный video_id трансляции. "
+                        f"Повтор через {resolve_retry_delay}с..."
+                    )
                 failed_attempts += 1
+                time.sleep(resolve_retry_delay)
+                continue
+
+            if self.plugin.api_client.ended_broadcast_id == broadcast_id:
                 time.sleep(10)
                 continue
 
@@ -366,8 +409,23 @@ class YouTubeChatClient:
                 poll_count = 0
 
                 while self._chat_running and chat.is_alive():
+                    selected_id = self.plugin.broadcast_id
+                    if (
+                        (len(selected_id) == 11 and selected_id != broadcast_id)
+                        or self.plugin.api_client.ended_broadcast_id == broadcast_id
+                    ):
+                        break
                     self._pytchat_active = True
                     data = chat.get()
+                    # write raw pytchat object (repr) where possible
+                    try:
+                        # Attempt to record the pytchat structure (items etc.) as primitives
+                        try:
+                            raw_log.write_raw("youtube", data, event="pytchat_poll", redact=True)
+                        except Exception:
+                            raw_log.write_raw("youtube", {"pytchat_obj": repr(data)}, event="pytchat_poll", redact=True)
+                    except Exception:
+                        pass
                     if data and data.items:
                         for c in data.items:
                             msg = self._parse_message(c, is_history=first_poll_ever)
@@ -412,6 +470,7 @@ class YouTubeChatClient:
     async def _api_chat_poll_loop(self):
         """Резервный опрос чата через официальный YouTube Data API v3 (liveChat/messages)."""
         next_page_token = None
+        last_broadcast_id = None
 
         while self._chat_running:
             try:
@@ -429,8 +488,17 @@ class YouTubeChatClient:
                 if not broadcast_id or len(broadcast_id) != 11:
                     await asyncio.sleep(10)
                     continue
+                if broadcast_id != last_broadcast_id:
+                    next_page_token = None
+                    last_broadcast_id = broadcast_id
+                if self.plugin.api_client.ended_broadcast_id == broadcast_id:
+                    await asyncio.sleep(10)
+                    continue
 
-                if not self.plugin.api_client.live_chat_id:
+                if (
+                    self.plugin.api_client.live_chat_broadcast_id != broadcast_id
+                    or not self.plugin.api_client.live_chat_id
+                ):
                     await self.plugin.api_client.fetch_chat_history(broadcast_id)
 
                 live_chat_id = self.plugin.api_client.live_chat_id
@@ -450,9 +518,17 @@ class YouTubeChatClient:
                     if next_page_token:
                         params["pageToken"] = next_page_token
 
-                    resp = await client.get(url, headers=self.plugin.api_client.headers, params=params)
+                    resp = await self.plugin.api_client._get(
+                        client, "liveChat.messages.list(poll)", url, params=params
+                    )
                     if resp.status_code == 200:
                         data = resp.json()
+                        # write raw API JSON (best-effort), redact sensitive fields
+                        try:
+                            raw_log.write_raw("youtube", data, event="api_poll", redact=True)
+                        except Exception:
+                            pass
+
                         next_page_token = data.get("nextPageToken")
                         polling_interval = (data.get("pollingIntervalMillis") or 4000) / 1000.0
 
@@ -468,10 +544,24 @@ class YouTubeChatClient:
                         self.plugin.api_client.live_chat_id = None
                         next_page_token = None
                         await asyncio.sleep(10)
+                    elif self.plugin.api_client.is_live_chat_ended(resp):
+                        self.plugin.api_client.live_chat_id = None
+                        self.plugin.api_client.ended_broadcast_id = broadcast_id
+                        next_page_token = None
+                        await asyncio.sleep(10)
+                    elif quota_error(resp):
+                        await asyncio.sleep(300)
                     else:
                         await asyncio.sleep(10)
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.debug(f"YouTube Chat API v3 polling: {e!r}")
-                await asyncio.sleep(10)
+                error_text = str(e).lower()
+                if "quota" in error_text:
+                    delay = 300
+                elif "401" in error_text or "oauth" in error_text or "unauthorized" in error_text:
+                    delay = 60
+                else:
+                    delay = 10
+                await asyncio.sleep(delay)
