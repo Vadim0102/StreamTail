@@ -1,4 +1,5 @@
 import json
+import secrets
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
 from app.utils import db
 from app.utils.logger import logger
@@ -39,7 +40,8 @@ async def chat_websocket_endpoint(websocket: WebSocket):
     from app.ui.web.server import get_core_app
 
     required_token = _configured_overlay_token()
-    if required_token and websocket.query_params.get("token", "") != required_token:
+    provided_token = websocket.query_params.get("token", "")
+    if required_token and not secrets.compare_digest(provided_token.encode("utf-8"), required_token.encode("utf-8")):
         logger.warning("Web Chat WS: подключение отклонено — неверный overlay_token.")
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
@@ -50,8 +52,12 @@ async def chat_websocket_endpoint(websocket: WebSocket):
             data = await websocket.receive_text()
             try:
                 payload = json.loads(data)
+                if not isinstance(payload, dict):
+                    continue
                 action = payload.get("action")
                 platform = payload.get("platform")
+                if platform is not None and not isinstance(platform, str):
+                    continue
                 core_app = get_core_app()
 
                 if core_app:
@@ -76,7 +82,11 @@ async def chat_websocket_endpoint(websocket: WebSocket):
                         await core_app.chat_service.delete_message(platform, msg_id)
                     elif action == "timeout" and platform:
                         user_id = payload.get("user_id")
-                        duration = payload.get("duration", 600)
+                        try:
+                            duration = int(payload.get("duration", 600))
+                        except (TypeError, ValueError):
+                            duration = 600
+                        duration = max(1, min(duration, 1209600))  # не больше 14 суток
                         await core_app.chat_service.ban_user(platform, user_id, duration=duration)
                     elif action == "ban" and platform:
                         user_id = payload.get("user_id")
@@ -84,6 +94,8 @@ async def chat_websocket_endpoint(websocket: WebSocket):
             except Exception as e:
                 logger.debug(f"Web Chat WS: ошибка обработки входящей команды: {e!r}")
     except WebSocketDisconnect:
+        pass
+    finally:
         ws_manager.disconnect(websocket)
 
 

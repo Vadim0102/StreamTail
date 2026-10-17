@@ -222,9 +222,11 @@ function formatMessageText(str) {
     if (!str) return "";
 
     // 1. Извлекаем теги эмодзи <img ...> во временные маркеры
+    // Маркеры — символы из Private Use Area; из пользовательского текста они вырезаются,
+    // поэтому зритель не может подделать маркер и подсунуть <img> внутрь href.
     const imgTokens = [];
-    let cleanStr = str.replace(/<img\s+[^>]*>/gi, function(match) {
-        const token = `___EMOTE_TOKEN_${imgTokens.length}___`;
+    let cleanStr = String(str).replace(/[\uE000\uE001]/g, "").replace(/<img\s+[^>]*>/gi, function(match) {
+        const token = `\uE000${imgTokens.length}\uE001`;
         imgTokens.push(sanitizeEmoteTag(match));
         return token;
     });
@@ -233,7 +235,7 @@ function formatMessageText(str) {
     let html = escapeHTML(cleanStr);
 
     // 3. Форматируем ссылки http/https
-    const urlRegex = /(https?:\/\/[^\s<]+)/g;
+    const urlRegex = /(https?:\/\/[^\s<\uE000\uE001]+)/g;
     html = html.replace(urlRegex, function(url) {
         let cleanUrl = url;
         let trailing = "";
@@ -245,9 +247,7 @@ function formatMessageText(str) {
     });
 
     // 4. Подставляем оригинальные теги <img> обратно
-    imgTokens.forEach((imgTag, idx) => {
-        html = html.replace(`___EMOTE_TOKEN_${idx}___`, imgTag);
-    });
+    html = html.replace(/\uE000(\d+)\uE001/g, (_, idx) => imgTokens[Number(idx)] ?? "");
 
     return html;
 }
@@ -257,7 +257,8 @@ function sanitizeEmoteTag(tag) {
         "static-cdn.jtvnw.net", "cdn.7tv.app", "cdn.betterttv.net",
         "cdn.frankerfacez.com", "static.frankerfacez.com", "static.goodgame.ru",
         "live.vkvideo.ru", "vkuserlive.ru", "userapi.com", "vk.com",
-        "ytimg.com", "googleusercontent.com", "ggpht.com"
+        "ytimg.com", "googleusercontent.com", "ggpht.com",
+        "files.kick.com", "kick.com"
     ];
     const src = tag.match(/\bsrc\s*=\s*["']([^"']+)["']/i)?.[1]?.replace(/&amp;/g, "&");
     if (!src) return escapeHTML(tag);

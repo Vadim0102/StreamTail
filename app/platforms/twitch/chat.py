@@ -9,6 +9,7 @@ from app.utils import http_client
 from app.utils.log_redact import redact_proxy_url
 from app.utils.logger import logger
 from app.utils import raw_log
+from app.utils.emotes import build_emote_img, replace_emote_words
 
 from app.core import __version__ as version
 
@@ -37,26 +38,15 @@ def _replace_twitch_emotes(text: str, emotes_tag: str, extra_emotes_map: dict = 
                 if 0 <= start <= end < len(text):
                     emote_code = text[start:end + 1]
                     e_url = f"https://static-cdn.jtvnw.net/emoticons/v2/{e_id}/default/dark/2.0"
-                    img_tag = f'<img src="{e_url}" class="chat-emote" alt=":{emote_code}:" title="{emote_code}">'
+                    img_tag = build_emote_img(e_url, emote_code)
                     text = text[:start] + img_tag + text[end + 1:]
         except Exception as e:
             logger.debug(f"Twitch Chat: ошибка разбора IRC emotes tag: {e!r}")
 
     # 2. Замена кастомных и глобальных смайлов (7TV / BetterTTV / FrankerFaceZ)
     if extra_emotes_map:
-        words = text.split(" ")
-        new_words = []
-        for word in words:
-            clean_w = word.strip()
-            # Пропускаем уже сформированные HTML-теги <img>
-            if clean_w.startswith("<img") or clean_w.endswith(">"):
-                new_words.append(word)
-            elif clean_w in extra_emotes_map:
-                e_url = extra_emotes_map[clean_w]
-                new_words.append(f'<img src="{e_url}" class="chat-emote" alt=":{clean_w}:" title="{clean_w}">')
-            else:
-                new_words.append(word)
-        text = " ".join(new_words)
+        # Уже вставленные <img> функция не трогает (раньше текст резался по пробелам и ломал теги)
+        text = replace_emote_words(text, extra_emotes_map)
 
     return text
 
@@ -171,7 +161,7 @@ class TwitchIRCClient:
 
         async def fetch_ffz(client):
             try:
-                resp = await client.get(f"https://api.frankersfacez.com/v1/room/{channel_login}")
+                resp = await client.get(f"https://api.frankerfacez.com/v1/room/{channel_login}")
                 if resp.status_code == 200:
                     for _, s_data in resp.json().get("sets", {}).items():
                         for e in s_data.get("emoticons", []):
@@ -188,7 +178,7 @@ class TwitchIRCClient:
             # Таймаут увеличен с 8 до 15с: при работе через socks5-прокси (см. лог)
             # запросы к FFZ/BTTV/7TV стабильно не укладывались в 8с и падали с
             # ConnectError/ConnectTimeout при каждом реконнекте.
-            async with http_client.create_client(timeout=15.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=15.0) as client:
                 # Все 4 источника кастомных смайлов запрашиваются одновременно!
                 await asyncio.gather(
                     fetch_7tv_global(client),
@@ -205,11 +195,17 @@ class TwitchIRCClient:
         if self._writer and self._chat_running:
             try:
                 target_channel = self.plugin.channel_slug or await self.plugin._fetch_auth_user_login()
-                if reply_parent_msg_id:
+                # Защита от IRC-инъекции: любые \r/\n в данных дали бы вторую команду протокола
+                clean_text = re.sub(r"[\r\n\x00]+", " ", str(text or "")).strip()
+                clean_channel = re.sub(r"[^a-zA-Z0-9_]", "", str(target_channel or "")).lower()
+                clean_reply_id = re.sub(r"[^a-zA-Z0-9\-_]", "", str(reply_parent_msg_id or ""))
+                if not clean_text or not clean_channel:
+                    return False
+                if clean_reply_id:
                     self._writer.write(
-                        f"@reply-parent-msg-id={reply_parent_msg_id} PRIVMSG #{target_channel} :{text}\r\n".encode())
+                        f"@reply-parent-msg-id={clean_reply_id} PRIVMSG #{clean_channel} :{clean_text}\r\n".encode())
                 else:
-                    self._writer.write(f"PRIVMSG #{target_channel} :{text}\r\n".encode())
+                    self._writer.write(f"PRIVMSG #{clean_channel} :{clean_text}\r\n".encode())
                 await self._writer.drain()
                 return True
             except Exception as e:
@@ -244,7 +240,7 @@ class TwitchIRCClient:
                 logger.info(f"Twitch Chat IRC: Подключение к #{target_channel} (NICK: {auth_user})...")
                 ssl_context = ssl.create_default_context()
 
-                proxy = http_client.get_proxy_settings()
+                proxy = http_client.get_proxy_settings(self.plugin.instance_id)
                 if proxy:
                     logger.debug(f"Twitch Chat IRC: Чат маршрутизируется через прокси-сервер {redact_proxy_url(proxy)}")
                     reader, writer = await http_client.open_proxied_connection(
@@ -441,7 +437,7 @@ class TwitchIRCClient:
         try:
             url = f"https://recent-messages.robotty.de/api/v2/recent-messages/{channel_login}"
             headers = {"User-Agent": f"StreamTail/{version}"}
-            async with http_client.create_client(timeout=15.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=15.0) as client:
                 resp = await client.get(url, headers=headers, params={"limit": 50})
                 if resp.status_code == 200:
                     data = resp.json()

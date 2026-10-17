@@ -14,7 +14,7 @@
 
 ## 3. Чтение и обновление данных трансляции (Studio API)
 Используются приватные эндпоинты Студии RUTUBE:
-* **Запрос**: `GET https://studio.rutube.ru/api/v2/stream/{broadcast_id}/`
+* **Запрос**: `GET https://studio.rutube.ru/api/v2/video/stream/{broadcast_id}/`
 * **Обновление заголовка и игры (POST)**:
   * **Запрос**: `POST https://studio.rutube.ru/api/v2/video/stream/{broadcast_id}/`
 

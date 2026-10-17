@@ -58,7 +58,8 @@ if sys.stdout is not None and hasattr(sys.stdout, "write"):
             sys.stdout,
             format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | <cyan>{name}</cyan>:<cyan>{function}</cyan> - <level>{message}</level>",
             backtrace=True,
-            diagnose=True
+            # diagnose=True дампит значения локальных переменных (токены, Authorization) в лог
+            diagnose=False
         )
     except Exception:
         pass
@@ -72,13 +73,34 @@ try:
         archive_dir = logs_dir / "archive"
         archive_dir.mkdir(parents=True, exist_ok=True)
         # collect files in logs_dir and nested raw/ directory for archival
+        import time as _time
+        _now = _time.time()
+        # Не трогаем файлы, в которые писали совсем недавно: они могут принадлежать
+        # уже запущенному экземпляру приложения (второй запуск / CLI).
+        _ACTIVE_WINDOW_SEC = 120
+
+        def _is_recent(path) -> bool:
+            try:
+                return (_now - path.stat().st_mtime) < _ACTIVE_WINDOW_SEC
+            except OSError:
+                return True
+
+        # Чистим старые архивы (retention Loguru на них не распространяется)
+        _ARCHIVE_RETENTION_SEC = 10 * 24 * 3600
+        for old_zip in archive_dir.glob("logs_archive_*.zip"):
+            try:
+                if (_now - old_zip.stat().st_mtime) > _ARCHIVE_RETENTION_SEC:
+                    old_zip.unlink()
+            except Exception:
+                pass
+
         existing = []
         for p in logs_dir.iterdir():
-            if p.is_file():
+            if p.is_file() and not _is_recent(p):
                 existing.append(p)
             elif p.is_dir() and p.name == 'raw':
                 for sub in p.rglob('*'):
-                    if sub.is_file():
+                    if sub.is_file() and not _is_recent(sub):
                         existing.append(sub)
         if existing:
             import zipfile, datetime
@@ -112,7 +134,7 @@ try:
         level="DEBUG",
         encoding="utf-8",
         backtrace=True,
-        diagnose=True
+        diagnose=False
     )
 except Exception as e:
     if sys.stderr is not None and hasattr(sys.stderr, "write"):

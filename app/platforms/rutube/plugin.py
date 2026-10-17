@@ -123,7 +123,7 @@ class RutubePlugin(BasePlugin):
 
         if self.token:
             try:
-                async with http_client.create_client(timeout=10.0) as client:
+                async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
                     url = "https://rutube.ru/api/v3/accounts/visitor/?client=wdp"
                     resp = await client.get(url, headers=self.headers)
                     if resp.status_code == 200:
@@ -140,7 +140,7 @@ class RutubePlugin(BasePlugin):
                 logger.debug(f"RUTUBE: Ошибка вызова visitor API: {e!r}")
 
             try:
-                async with http_client.create_client(timeout=10.0) as client:
+                async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
                     url = "https://studio.rutube.ru/api/v2/video/stream/owner/?page=1&per_page=20"
                     resp = await client.get(url, headers=self.headers)
                     if resp.status_code == 200:
@@ -180,7 +180,7 @@ class RutubePlugin(BasePlugin):
             f"https://rutube.ru/video/person/{owner}/"
         ]
 
-        async with http_client.create_client(timeout=10.0) as client:
+        async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
             for url in urls:
                 try:
                     resp = await client.get(url, headers={
@@ -209,7 +209,7 @@ class RutubePlugin(BasePlugin):
             return {"found": False, "error": "Требуются куки или API токен"}
 
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
                 url = "https://studio.rutube.ru/api/v2/video/stream/owner/?page=1&per_page=20"
                 resp = await client.get(url, headers=self.headers)
                 if resp.status_code != 200:
@@ -287,7 +287,7 @@ class RutubePlugin(BasePlugin):
 
         if self.broadcast_id:
             try:
-                async with http_client.create_client(timeout=10.0) as client:
+                async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
                     stream_url = f"https://studio.rutube.ru/api/v2/video/stream/{self.broadcast_id}/"
                     resp = await client.get(stream_url, headers=self.headers)
 
@@ -375,7 +375,7 @@ class RutubePlugin(BasePlugin):
             return []
 
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
                 url = "https://studio.rutube.ru/api/v2/video/stream/owner/?page=1&per_page=20"
                 resp = await client.get(url, headers=self.headers)
 
@@ -419,7 +419,7 @@ class RutubePlugin(BasePlugin):
 
     async def _update_stream_info(self, broadcast_id: str, **kwargs) -> str:
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
                 get_url = f"https://studio.rutube.ru/api/v2/video/stream/{broadcast_id}/"
                 get_resp = await client.get(get_url, headers=self.headers)
                 if get_resp.status_code != 200:
@@ -476,7 +476,7 @@ class RutubePlugin(BasePlugin):
 
         category_id = None
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
                 cat_url = "https://rutube.ru/api/video/category/"
                 cat_resp = await client.get(cat_url)
                 if cat_resp.status_code == 200:
@@ -515,7 +515,7 @@ class RutubePlugin(BasePlugin):
             category_id = int(game)
         else:
             try:
-                async with http_client.create_client(timeout=10.0) as client:
+                async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
                     cat_url = "https://rutube.ru/api/video/category/"
                     cat_resp = await client.get(cat_url)
                     if cat_resp.status_code == 200:
@@ -547,7 +547,7 @@ class RutubePlugin(BasePlugin):
         }
 
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
                 create_url = "https://studio.rutube.ru/api/v2/video/create/stream/"
                 resp = await client.post(create_url, headers=headers, json=payload)
 
@@ -594,7 +594,7 @@ class RutubePlugin(BasePlugin):
         headers["Content-Type"] = "application/json"
 
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
                 url = f"https://studio.rutube.ru/api/v2/video/stream/{broadcast_id}/"
                 resp = await client.post(url, headers=headers, json={"access_status": "public"})
                 if resp.status_code == 200:
@@ -619,7 +619,7 @@ class RutubePlugin(BasePlugin):
         headers["Content-Type"] = "application/json"
 
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
                 url = f"https://studio.rutube.ru/api/v2/video/stream/{broadcast_id}/"
                 resp = await client.post(url, headers=headers, json={"stream_status": "done"})
                 if resp.status_code == 200:
@@ -657,7 +657,7 @@ class RutubePlugin(BasePlugin):
 
         if self.token:
             try:
-                async with http_client.create_client(timeout=10.0) as client:
+                async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
                     url = "https://rutube.ru/api/v3/accounts/visitor/?client=wdp"
                     resp = await client.get(url, headers=self.headers)
                     if resp.status_code == 200:

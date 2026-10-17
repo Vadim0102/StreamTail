@@ -30,15 +30,16 @@ def _verify_api_token(
     elif authorization and authorization.lower().startswith("bearer "):
         provided = authorization[7:].strip()
 
-    if provided != required_token:
+    # compare_digest — сравнение за константное время (защита от timing-атак)
+    if not provided or not secrets.compare_digest(provided.encode("utf-8"), required_token.encode("utf-8")):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Недействительный или отсутствующий API токен StreamTail."
         )
 
 
-# Эти маршруты нужны до авторизации: иначе пользователь с потерянным ключом
-# не сможет открыть панель и выключить защиту. Сервер слушает только localhost.
+# Публичным остаётся ТОЛЬКО read-only статус «включена ли защита» (нужен панели,
+# чтобы понять, спрашивать ли ключ). Всё, что меняет защиту, требует авторизации.
 public_router = APIRouter()
 
 
@@ -53,39 +54,87 @@ async def access_status():
     return {"enabled": bool(token)}
 
 
-@public_router.post("/api/access/enable")
+# Подключаем зависимость авторизации ко всем остальным эндпоинтам
+router = APIRouter(dependencies=[Depends(_verify_api_token)])
+
+
+def _set_overlay_token(token: str) -> None:
+    """Меняет overlay_token и в БД, и в конфиге ядра в памяти (иначе следующее сохранение настроек его затрёт)."""
+    from app.ui.web.server import get_core_app
+    core_app = get_core_app()
+    if core_app:
+        core_app.config.setdefault("app", {})["overlay_token"] = token
+        profile_manager.save_current_profile_config(core_app.config)
+    else:
+        config = _stored_config()
+        config.setdefault("app", {})["overlay_token"] = token
+        save_config(config)
+
+
+# Если защита выключена, _verify_api_token пропускает всех (первичное включение);
+# если включена — для enable/rotate/disable нужен действующий ключ.
+@router.post("/api/access/enable")
 async def enable_access():
-    config = _stored_config()
-    app_config = config.setdefault("app", {})
-    token = str(app_config.get("overlay_token", "")).strip()
+    token = str((_stored_config().get("app", {}) or {}).get("overlay_token", "")).strip()
     if not token:
         token = secrets.token_urlsafe(32)
-        app_config["overlay_token"] = token
-        save_config(config)
+        _set_overlay_token(token)
     return {"enabled": True, "token": token}
 
 
-@public_router.post("/api/access/rotate")
+@router.post("/api/access/rotate")
 async def rotate_access():
-    config = _stored_config()
-    app_config = config.setdefault("app", {})
     token = secrets.token_urlsafe(32)
-    app_config["overlay_token"] = token
-    save_config(config)
+    _set_overlay_token(token)
     return {"enabled": True, "token": token}
 
 
-@public_router.post("/api/access/disable")
+@router.post("/api/access/disable")
 async def disable_access():
-    config = _stored_config()
-    app_config = config.setdefault("app", {})
-    app_config["overlay_token"] = ""
-    save_config(config)
+    _set_overlay_token("")
     return {"enabled": False}
 
 
-# Подключаем зависимость авторизации ко всем остальным эндпоинтам
-router = APIRouter(dependencies=[Depends(_verify_api_token)])
+_SECRET_MASK = "********"
+_SECRET_KEYS = {
+    "client_secret", "token", "telegram_bot_token", "discord_webhook_url", "password",
+    "cookie", "cookies", "session_token", "access_token", "refresh_token", "api_key", "authorization",
+}
+
+
+def _mask_config(obj):
+    """Копия конфига без секретов: web-клиент получает маску, а не реальные значения."""
+    from app.utils.log_redact import redact_proxy_url
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if kl in _SECRET_KEYS and isinstance(v, str) and v:
+                out[k] = _SECRET_MASK
+            elif kl == "proxy_url" and isinstance(v, str):
+                out[k] = redact_proxy_url(v)
+            else:
+                out[k] = _mask_config(v)
+        return out
+    if isinstance(obj, list):
+        return [_mask_config(x) for x in obj]
+    return obj
+
+
+def _restore_masked(new, old):
+    """Если клиент прислал маску вместо секрета — оставляем прежнее значение."""
+    from app.utils.log_redact import redact_proxy_url
+    if not isinstance(new, dict) or not isinstance(old, dict):
+        return new
+    for k, v in list(new.items()):
+        kl = str(k).lower()
+        if kl in _SECRET_KEYS and v == _SECRET_MASK:
+            new[k] = old.get(k, "")
+        elif kl == "proxy_url" and isinstance(v, str) and isinstance(old.get(k), str) and v == redact_proxy_url(old[k]):
+            new[k] = old[k]
+        elif isinstance(v, dict):
+            _restore_masked(v, old.get(k))
+    return new
 
 
 def _platform_type(platform: str) -> str:
@@ -245,7 +294,7 @@ async def get_config():
         raise HTTPException(status_code=503, detail="StreamTail ядро недоступно")
     from app.utils import theme_manager
     return {
-        "config": core_app.config,
+        "config": _mask_config(core_app.config),
         "profiles": list(profile_manager.get_all_profiles().keys()),
         "active_profile": profile_manager.get_active_profile_name(),
         "ui_preferences": {
@@ -279,6 +328,7 @@ async def update_config(req: ConfigRequest):
                 raise HTTPException(status_code=400, detail="Неизвестная тема оформления.")
             db.set_setting("theme_name", theme_name)
 
+    _restore_masked(req.config, core_app.config)
     old_platforms = core_app.config.get("platforms", {})
     new_platforms = req.config.get("platforms", {})
     restart_keys = {

@@ -1,5 +1,5 @@
 import urllib.parse
-import httpx
+from app.utils import http_client
 from app.utils.config import save_config
 from app.utils.logger import logger
 
@@ -38,8 +38,11 @@ class GameService:
                 encoded_query = urllib.parse.quote(clean_query)
                 url = f"https://api.twitch.tv/helix/search/categories?query={encoded_query}"
 
-                async with httpx.AsyncClient(timeout=5.0) as client:
-                    resp = await client.get(url, headers=twitch_plugin.headers)
+                # headers живут в api_client (у TwitchPlugin их нет -> раньше всегда AttributeError),
+                # токен нужно освежить заранее, а запрос пустить через http_client (прокси)
+                await twitch_plugin._ensure_token_valid()
+                async with http_client.create_client(timeout=5.0) as client:
+                    resp = await client.get(url, headers=twitch_plugin.api_client.headers)
                     if resp.status_code == 200:
                         data = resp.json()
                         return [item["name"] for item in data.get("data", [])]

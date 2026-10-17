@@ -7,7 +7,7 @@ import re
 import time
 from collections import OrderedDict
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 import websockets
@@ -50,9 +50,13 @@ def _format_value(value: Any, variables: dict[str, str]) -> Any:
     if isinstance(value, list):
         return [_format_value(item, variables) for item in value]
     if isinstance(value, str):
-        for key, replacement in variables.items():
-            value = value.replace("{" + key + "}", replacement)
-        return value
+        # Один проход: значения подставляются и повторно НЕ разбираются, поэтому текст чата
+        # вида "{channel}" не превращается в подстановку на следующей итерации.
+        return re.sub(
+            r"\{(\w+)\}",
+            lambda m: str(variables[m.group(1)]) if m.group(1) in variables else m.group(0),
+            value,
+        )
     return value
 
 
@@ -91,11 +95,16 @@ class CustomPlugin(BasePlugin):
             return {}
         return {str(key): str(item) for key, item in value.items() if item is not None}
 
-    def _url(self, url: str) -> str:
-        return _format_value(url, {
+    def _url(self, url: str, schemes: tuple[str, ...] = ("http", "https")) -> str:
+        formatted = _format_value(url, {
             "channel": quote(self.channel_slug, safe=""),
             "instance_id": quote(self.instance_id, safe=""),
         })
+        # Профили можно импортировать: file://, ftp:// и т.п. из чужого конфига не исполняем
+        parsed = urlparse(str(formatted).strip())
+        if parsed.scheme.lower() not in schemes or not parsed.hostname:
+            raise ValueError(f"Недопустимый URL ({'/'.join(schemes)} ожидается): {parsed.scheme or 'без схемы'}")
+        return str(formatted).strip()
 
     async def get_status(self) -> dict[str, Any]:
         url = str(self.config.get("status_url") or "").strip()
@@ -111,7 +120,7 @@ class CustomPlugin(BasePlugin):
 
         method = str(self.config.get("status_method") or "GET").upper()
         headers = self._headers(self.config.get("status_headers"))
-        async with http_client.create_client(timeout=15.0) as client:
+        async with http_client.create_client(proxy_url=self.proxy_url, timeout=15.0) as client:
             response = await client.request(method, self._url(url), headers=headers)
             response.raise_for_status()
             payload = response.json()
@@ -170,7 +179,7 @@ class CustomPlugin(BasePlugin):
         while self.enabled:
             try:
                 headers = self._headers(self.config.get("chat_headers"))
-                url = self._url(str(self.config["chat_url"]))
+                url = self._url(str(self.config["chat_url"]), schemes=("ws", "wss"))
                 header_arg = (
                     "additional_headers"
                     if "additional_headers" in inspect.signature(websockets.connect).parameters
@@ -210,7 +219,7 @@ class CustomPlugin(BasePlugin):
             try:
                 method = str(self.config.get("chat_method") or "GET").upper()
                 headers = self._headers(self.config.get("chat_headers"))
-                async with http_client.create_client(timeout=15.0) as client:
+                async with http_client.create_client(proxy_url=self.proxy_url, timeout=15.0) as client:
                     response = await client.request(method, self._url(str(self.config["chat_url"])), headers=headers)
                     response.raise_for_status()
                     self._process_chat_payload(response.json())
@@ -283,11 +292,10 @@ class CustomPlugin(BasePlugin):
         }
         payload_template = self.config.get("send_body", {"text": "{text}"})
         payload = _format_value(payload_template, variables)
-        if isinstance(payload, str):
-            payload = payload.replace("{text}", text)
 
         if self._websocket and str(self.config.get("chat_mode") or "").lower() == "websocket":
-            await self._websocket.send(json.dumps(payload, ensure_ascii=False))
+            # строковый шаблон отправляем как есть: json.dumps(str) давал бы лишнюю JSON-строку в кавычках
+            await self._websocket.send(payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False))
             return True
 
         url = str(self.config.get("send_url") or "").strip()
@@ -297,7 +305,7 @@ class CustomPlugin(BasePlugin):
             return False
         method = str(self.config.get("send_method") or "POST").upper()
         headers = self._headers(self.config.get("send_headers"))
-        async with http_client.create_client(timeout=15.0) as client:
+        async with http_client.create_client(proxy_url=self.proxy_url, timeout=15.0) as client:
             response = await client.request(method, self._url(url), headers=headers, json=payload)
             response.raise_for_status()
         return True

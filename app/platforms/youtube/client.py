@@ -67,7 +67,7 @@ class YouTubeApiClient:
         quota_message = quota_error(response)
         if quota_message:
             mark_quota_exceeded(quota_message, self.quota_key)
-        if response.status_code == 401 and method.upper() == "GET":
+        if response.status_code == 401:
             logger.warning(f"YouTube Data API {operation} returned HTTP 401; attempting one OAuth token refresh.")
             if await self.plugin._force_token_refresh(force=True, rejected_token=used_token):
                 ensure_quota_available(self.quota_key)
@@ -113,7 +113,7 @@ class YouTubeApiClient:
 
         if self.plugin.token:
             try:
-                async with http_client.create_client(timeout=10.0) as client:
+                async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                     url = "https://youtube.googleapis.com/youtube/v3/liveBroadcasts"
                     resp = await self._get(
                         client,
@@ -166,7 +166,7 @@ class YouTubeApiClient:
                 raise
 
         try:
-            async with http_client.create_client(timeout=15.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=15.0) as client:
                 video_url = "https://youtube.googleapis.com/youtube/v3/videos"
                 v_resp = await self._get(
                     client,
@@ -229,7 +229,7 @@ class YouTubeApiClient:
     async def get_last_broadcast_details(self) -> dict:
         """Получает параметры самого последнего стрима с YouTube (даже созданного на сайте)."""
         try:
-            async with http_client.create_client(timeout=15.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=15.0) as client:
                 resp = await self._get(
                     client,
                     "liveBroadcasts.list(last settings)",
@@ -287,7 +287,7 @@ class YouTubeApiClient:
     async def edit_broadcast(self, broadcast_id: str, title: str = None, category_id: str = None, description: str = None, privacy: str = None) -> str:
         """Полное редактирование существующих параметров трансляции на YouTube."""
         try:
-            async with http_client.create_client(timeout=15.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=15.0) as client:
                 url = f"https://youtube.googleapis.com/youtube/v3/liveBroadcasts?part=snippet,status&id={broadcast_id}"
                 get_resp = await self._get(client, "liveBroadcasts.list(edit)", url)
                 if get_resp.status_code != 200:
@@ -326,7 +326,7 @@ class YouTubeApiClient:
     async def fetch_broadcasts(self, active_only: bool = False, channel_name: str = "") -> list:
         broadcast_status = "active" if active_only else "all"
         try:
-            async with http_client.create_client(timeout=15.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=15.0) as client:
                 resp = await self._get(
                     client,
                     f"liveBroadcasts.list(broadcastStatus={broadcast_status})",
@@ -491,7 +491,7 @@ class YouTubeApiClient:
 
     async def fetch_live_streams(self) -> list:
         try:
-            async with http_client.create_client(timeout=15.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=15.0) as client:
                 url = "https://youtube.googleapis.com/youtube/v3/liveStreams"
                 resp = await self._get(
                     client,
@@ -520,7 +520,7 @@ class YouTubeApiClient:
             raise
 
     async def update_title(self, broadcast_id: str, title: str) -> str:
-        async with http_client.create_client() as client:
+        async with http_client.create_client(proxy_url=self.plugin.proxy_url) as client:
             url = f"https://youtube.googleapis.com/youtube/v3/liveBroadcasts?part=snippet&id={broadcast_id}"
             current = await self._get(client, "liveBroadcasts.list(title update)", url)
             data = current.json()
@@ -538,7 +538,7 @@ class YouTubeApiClient:
 
     async def update_category(self, broadcast_id: str, category_id: str) -> str:
         try:
-            async with http_client.create_client() as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url) as client:
                 url = f"https://youtube.googleapis.com/youtube/v3/videos?part=snippet&id={broadcast_id}"
                 resp = await self._get(client, "videos.list(category update)", url)
                 if resp.status_code != 200:
@@ -574,7 +574,7 @@ class YouTubeApiClient:
         start_time = (datetime.datetime.now(timezone.utc) + datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         try:
-            async with http_client.create_client(timeout=20.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=20.0) as client:
                 selected_stream_id = stream_id
                 stream_key = ""
 
@@ -651,6 +651,12 @@ class YouTubeApiClient:
                 if bind_resp.status_code != 200:
                     return {"success": False, "error": "YouTube: Ошибка связывания трансляции"}
 
+                # Раньше game_category_id принимался, но нигде не применялся
+                if game_category_id:
+                    category_result = await self.update_category(broadcast_id, game_category_id)
+                    if "Ошибка" in category_result or "Исключение" in category_result or "не найден" in category_result:
+                        logger.warning(f"YouTube Client: категория не применена к новой трансляции: {category_result}")
+
                 return {
                     "success": True,
                     "broadcast_id": broadcast_id,
@@ -662,7 +668,7 @@ class YouTubeApiClient:
 
     async def publish_broadcast(self, broadcast_id: str) -> str:
         try:
-            async with http_client.create_client(timeout=20.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=20.0) as client:
                 url = f"https://youtube.googleapis.com/youtube/v3/liveBroadcasts?part=snippet,status&id={broadcast_id}"
                 current = await self._get(client, "liveBroadcasts.list(publish)", url)
                 data = current.json()
@@ -687,7 +693,7 @@ class YouTubeApiClient:
 
     async def stop_broadcast(self, broadcast_id: str) -> str:
         try:
-            async with http_client.create_client(timeout=20.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=20.0) as client:
                 transition_url = "https://youtube.googleapis.com/youtube/v3/liveBroadcasts/transition"
                 resp = await self._request(
                     client, "POST", "liveBroadcasts.transition", transition_url,
@@ -717,7 +723,7 @@ class YouTubeApiClient:
                 "Content-Length": str(len(image_data))
             }
 
-            async with http_client.create_client(timeout=30.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=30.0) as client:
                 url = "https://www.googleapis.com/upload/youtube/v3/thumbnails/set"
                 resp = await self._request(
                     client, "POST", "thumbnails.set", url,
@@ -733,7 +739,7 @@ class YouTubeApiClient:
         self._bind_live_chat_to_broadcast(broadcast_id)
         if not self.live_chat_id:
             try:
-                async with http_client.create_client(timeout=10.0) as client:
+                async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                     url = f"https://youtube.googleapis.com/youtube/v3/liveBroadcasts?part=snippet&id={broadcast_id}"
                     resp = await self._get(client, "liveBroadcasts.list(chat history)", url)
                     if resp.status_code == 200:
@@ -749,7 +755,7 @@ class YouTubeApiClient:
             return []
 
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                 url = "https://youtube.googleapis.com/youtube/v3/liveChat/messages"
                 resp = await self._get(client, "liveChat.messages.list(history)", url, params={
                     "liveChatId": self.live_chat_id,
@@ -771,7 +777,7 @@ class YouTubeApiClient:
         self._bind_live_chat_to_broadcast(broadcast_id)
         if not self.live_chat_id:
             try:
-                async with http_client.create_client(timeout=10.0) as client:
+                async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                     url = f"https://youtube.googleapis.com/youtube/v3/liveBroadcasts?part=snippet&id={broadcast_id}"
                     resp = await self._get(client, "liveBroadcasts.list(chat message)", url)
                     if resp.status_code == 200:
@@ -786,7 +792,7 @@ class YouTubeApiClient:
             return None
 
         try:
-            async with http_client.create_client() as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url) as client:
                 url = "https://youtube.googleapis.com/youtube/v3/liveChat/messages?part=snippet"
                 payload = {
                     "snippet": {
@@ -822,7 +828,7 @@ class YouTubeApiClient:
         target_text = cached_data.get("text", "").strip().lower()
 
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                 url = "https://youtube.googleapis.com/youtube/v3/liveChat/messages"
                 resp = await self._get(client, "liveChat.messages.list(match)", url, params={
                     "liveChatId": self.live_chat_id,
@@ -857,7 +863,7 @@ class YouTubeApiClient:
 
     async def delete_message(self, message_id: str, retry_on_auth: bool = True) -> bool:
         try:
-            async with http_client.create_client() as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url) as client:
                 url = f"https://youtube.googleapis.com/youtube/v3/liveChat/messages?id={message_id}"
                 resp = await self._request(client, "DELETE", "liveChat.messages.delete", url)
 
@@ -893,7 +899,7 @@ class YouTubeApiClient:
             payload["snippet"]["banDurationSeconds"] = int(duration)
 
         try:
-            async with http_client.create_client() as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url) as client:
                 url = "https://www.googleapis.com/youtube/v3/liveChat/bans?part=snippet"
                 resp = await self._request(client, "POST", "liveChat.bans.insert", url, json=payload)
                 return resp.status_code in (200, 201)

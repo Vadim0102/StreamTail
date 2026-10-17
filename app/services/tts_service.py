@@ -69,6 +69,28 @@ def _is_transient_tts_error(error: Exception) -> bool:
 
 
 class TTSService:
+    # Вложенные квантификаторы вида (a+)+ / (a*)* / (a+)* — классический источник катастрофического
+    # бэктрекинга; re из stdlib таймаута не имеет, поэтому такие шаблоны не исполняем вообще.
+    _NESTED_QUANTIFIER_RE = re.compile(r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]")
+    _regex_cache: dict = {}
+
+    @classmethod
+    def _compile_filter_regex(cls, pattern: str):
+        if pattern in cls._regex_cache:
+            return cls._regex_cache[pattern]
+        compiled = None
+        if len(pattern) > 200 or cls._NESTED_QUANTIFIER_RE.search(pattern):
+            logger.warning("TTS: regex_filter отклонён как потенциально опасный (слишком длинный или с вложенными квантификаторами).")
+        else:
+            try:
+                compiled = re.compile(pattern, re.IGNORECASE)
+            except re.error as e:
+                logger.warning(f"TTS: некорректный regex_filter: {e}")
+        if len(cls._regex_cache) > 32:
+            cls._regex_cache.clear()
+        cls._regex_cache[pattern] = compiled
+        return compiled
+
     def __init__(self, config: dict, event_bus):
         self.config = config.get("tts", {}) if isinstance(config, dict) else {}
         self.event_bus = event_bus
@@ -201,13 +223,12 @@ class TTSService:
                 logger.debug(f"TTS: пропущен пользователь @{author_name} (из списка игнорирования ПКМ)")
                 return
 
-        regex_pat = self.config.get("regex_filter", "").strip()
+        regex_pat = str(self.config.get("regex_filter", "") or "").strip()
         if regex_pat:
-            try:
-                if re.search(regex_pat, clean_text, re.IGNORECASE):
-                    return
-            except Exception:
-                pass
+            compiled = self._compile_filter_regex(regex_pat)
+            # Текст ограничиваем: даже «безопасный» шаблон не должен молотить мегабайты
+            if compiled is not None and compiled.search(clean_text[:500]):
+                return
 
         if self.config.get("skip_duplicates", True):
             cooldown = self.config.get("duplicate_cooldown", 15)
@@ -327,11 +348,12 @@ class TTSService:
             if not self.running:
                 return
 
-            from app.utils.http_client import get_proxy_settings
+            from app.utils.http_client import get_proxy_settings, _normalize_proxy_setting
             # У TTS может быть собственный прокси (app_config.tts.proxy_url),
             # который приоритетнее общего app.proxy_url — см. пояснение у предупреждения
             # ниже про несовместимость edge-tts с SOCKS5.
             proxy_url = proxy_url or self.config.get("proxy_url") or get_proxy_settings("tts")
+            proxy_url = _normalize_proxy_setting(proxy_url) if proxy_url is not None else None
 
             with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp_file:
                 tmp_path = tmp_file.name

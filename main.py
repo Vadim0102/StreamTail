@@ -1,13 +1,9 @@
 import argparse
 import asyncio
 import sys
-import time
 
 from app.core.app import StreamTailApp
 from app.utils.logger import logger
-
-
-WEB_URL = "http://127.0.0.1:8000"
 
 
 def _configure_event_loop_policy() -> None:
@@ -26,18 +22,8 @@ async def _run_web() -> None:
 
         if not web_server.server_instance or not web_server.server_task:
             raise RuntimeError("Веб-сервер не создал задачу запуска.")
-
-        deadline = time.monotonic() + 30
-        while not web_server.server_instance.started:
-            if web_server.server_task.done():
-                await web_server.server_task
-                raise RuntimeError("Веб-сервер завершился до завершения запуска.")
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Веб-сервер не запустился за отведенное время.")
-            await asyncio.sleep(0.05)
-
-        logger.info(f"Веб-интерфейс StreamTail доступен по адресу {WEB_URL}")
-        # webbrowser.open(WEB_URL)
+        if not web_server.server_instance.started:
+            raise RuntimeError("Веб-сервер завершился до завершения запуска.")
         await web_server.server_task
     finally:
         await app.shutdown_async()

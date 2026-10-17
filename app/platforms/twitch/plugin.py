@@ -94,7 +94,7 @@ class TwitchPlugin(BasePlugin):
             return ""
 
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
                 resp = await client.get("https://api.twitch.tv/helix/users", headers={
                     "Client-Id": self.token_data.get("client_id", self.client_id),
                     "Authorization": f"Bearer {self.token}"

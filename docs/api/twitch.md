@@ -3,7 +3,7 @@
 Взаимодействие с платформой Twitch разделено на две части: работа со статистикой и метаданными через HTTP API Helix и двунаправленный асинхронный обмен сообщениями чата по протоколу IRC поверх защищенного сокета SSL.
 
 ## 1. Чтение статуса трансляции (Helix API)
-* **Запрос**: `GET https://api.twitch.tv/helix/streams?user_id={broadcaster_id}`
+* **Запрос**: `GET https://api.twitch.tv/helix/streams?user_login={channel_login}`
 * **Заголовки**:
   * `Client-Id: <client_id>`
   * `Authorization: Bearer <access_token>`

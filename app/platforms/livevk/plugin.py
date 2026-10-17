@@ -74,10 +74,6 @@ class LiveVKPlugin(BasePlugin):
         return self.config.get("token", "").strip() or self.token_data.get("access_token", "")
 
     @property
-    def proxy_url(self) -> str | None:
-        return http_client.get_proxy_settings("livevk")
-
-    @property
     def client_id(self):
         config_token = self.config.get("token", "").strip()
 

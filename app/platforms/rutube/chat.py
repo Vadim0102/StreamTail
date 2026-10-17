@@ -53,7 +53,7 @@ class RutubeChatClient:
             payload["parent_id"] = str(reply_parent_msg_id)
 
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                 resp = await client.post(url, headers=headers, json=payload)
                 if resp.status_code in (200, 201):
                     data = resp.json()
@@ -130,7 +130,7 @@ class RutubeChatClient:
             "only_active": "true"
         }
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                 resp = await client.get(url, headers=self.plugin.headers, params=params)
                 if resp.status_code == 200:
                     data = resp.json()
@@ -158,7 +158,7 @@ class RutubeChatClient:
             "format": "json",
             "only_active": "true"
         }
-        async with http_client.create_client(timeout=10.0) as client:
+        async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
             resp = await client.get(url, headers=self.plugin.headers, params=params)
             if resp.status_code == 200:
                 data = resp.json()

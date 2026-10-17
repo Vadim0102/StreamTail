@@ -27,6 +27,28 @@ TTS_VOICE_OPTIONS = {
     ],
     "google": ["ru", "en", "uk", "de", "fr", "es", "it", "pl", "tr", "ja", "zh-CN"],
 }
+PROXY_MODE_LABELS = {
+    "system": "Системный / по умолчанию",
+    "direct": "Без прокси",
+    "custom": "Свой прокси",
+}
+
+
+def _proxy_mode(value):
+    raw = str(value or "").strip().strip("\"'").strip()
+    if not raw:
+        return "system"
+    if raw.casefold() in {"none", "-", "disabled", "откл", "0"}:
+        return "direct"
+    return "custom"
+
+
+def _proxy_config_value(mode, value):
+    if mode == "direct":
+        return "disabled"
+    if mode == "custom":
+        return value.strip()
+    return ""
 
 
 class SettingsTab(ttk.Frame):
@@ -171,10 +193,29 @@ class SettingsTab(ttk.Frame):
 
         proxy_frame = ttk.Frame(app_frame)
         proxy_frame.pack(fill="x", pady=5)
-        ttk.Label(proxy_frame, text="Глобальный прокси-сервер (http/socks5):").pack(side="left")
-        self.proxy_var = tk.StringVar(master=self, value=str(self.app_core.config["app"].get("proxy_url", "")))
+        ttk.Label(proxy_frame, text="Глобальный прокси:").pack(side="left")
+        global_proxy = self.app_core.config["app"].get("proxy_url", "")
+        self.proxy_mode_var = tk.StringVar(master=self, value=PROXY_MODE_LABELS[_proxy_mode(global_proxy)])
+        self.combo_proxy_mode = ttk.Combobox(
+            proxy_frame,
+            textvariable=self.proxy_mode_var,
+            values=list(PROXY_MODE_LABELS.values()),
+            state="readonly",
+            width=28,
+        )
+        self.combo_proxy_mode.pack(side="left", padx=(10, 4))
+        self.proxy_var = tk.StringVar(master=self, value=str(global_proxy) if _proxy_mode(global_proxy) == "custom" else "")
         self.entry_proxy = ttk.Entry(proxy_frame, textvariable=self.proxy_var, width=35)
-        self.entry_proxy.pack(side="left", padx=10)
+        self.entry_proxy.pack(side="left", padx=4)
+        self.combo_proxy_mode.bind("<<ComboboxSelected>>", lambda _event: self._update_global_proxy_entry())
+        self._update_global_proxy_entry()
+        ttk.Label(
+            app_frame,
+            text="Системный режим использует прокси Windows; «Без прокси» подключается напрямую. "
+                 "Настройки подключения по умолчанию наследуют этот режим.",
+            wraplength=760,
+            foreground="#6c7086",
+        ).pack(anchor="w", padx=2, pady=(0, 5))
 
         theme_frame = ttk.Frame(app_frame)
         theme_frame.pack(fill="x", pady=5)
@@ -336,7 +377,11 @@ class SettingsTab(ttk.Frame):
         """Полная синхронизация полей ввода интерфейса при смене профиля конфигурации."""
         app_cfg = config.get("app", {})
         self.interval_var.set(str(app_cfg.get("check_interval", 15)))
-        self.proxy_var.set(str(app_cfg.get("proxy_url", "")))
+        proxy_value = app_cfg.get("proxy_url", "")
+        proxy_mode = _proxy_mode(proxy_value)
+        self.proxy_mode_var.set(PROXY_MODE_LABELS[proxy_mode])
+        self.proxy_var.set(str(proxy_value) if proxy_mode == "custom" else "")
+        self._update_global_proxy_entry()
         self.hide_to_tray_var.set(db.get_setting("hide_to_tray", True))
 
         theme_name = db.get_setting("theme_name", theme_manager.get_current_theme_name())
@@ -386,6 +431,13 @@ class SettingsTab(ttk.Frame):
                 vars_dict["enabled"].set(p_cfg.get("enabled", True))
                 for k, v in vars_dict.items():
                     if k != "enabled":
+                        if k == "proxy_mode":
+                            v.set(PROXY_MODE_LABELS[_proxy_mode(p_cfg.get("proxy_url", ""))])
+                            continue
+                        if k == "proxy_url":
+                            proxy_value = p_cfg.get("proxy_url", "")
+                            v.set(str(proxy_value) if _proxy_mode(proxy_value) == "custom" else "")
+                            continue
                         if isinstance(v, tk.Text):
                             v.delete("1.0", tk.END)
                             custom_config = {key: value for key, value in p_cfg.items() if key != "enabled"}
@@ -506,6 +558,12 @@ class SettingsTab(ttk.Frame):
 
         self.platform_entries = {}
         self.platform_draft = copy.deepcopy(self.app_core.config.get("platforms", {}))
+        ttk.Label(
+            parent,
+            text="Для подключения выберите системный/глобальный режим, прямое подключение или свой прокси.",
+            wraplength=760,
+            foreground="#6c7086",
+        ).pack(anchor="w", pady=(4, 6))
         add_row = ttk.Frame(parent)
         add_row.pack(fill="x", pady=(8, 4))
         ttk.Label(
@@ -619,6 +677,18 @@ class SettingsTab(ttk.Frame):
         for instance_id, vars_dict in self.platform_entries.items():
             platform_cfg = self.platform_draft.setdefault(instance_id, {})
             for key, var in vars_dict.items():
+                if key == "proxy_mode":
+                    continue
+                if key == "proxy_url":
+                    mode = next(
+                        (mode for mode, label in PROXY_MODE_LABELS.items() if vars_dict["proxy_mode"].get() == label),
+                        "system",
+                    )
+                    if mode == "custom" and not var.get().strip():
+                        messagebox.showerror("Прокси", f"Укажите адрес прокси для подключения {instance_id}.")
+                        return False
+                    platform_cfg[key] = _proxy_config_value(mode, var.get())
+                    continue
                 if isinstance(var, tk.Text):
                     try:
                         custom_config = json.loads(var.get("1.0", tk.END))
@@ -730,9 +800,36 @@ class SettingsTab(ttk.Frame):
             for key, label_text in field_labels[platform_type] + [
                 ("display_name", "Короткое имя подключения (необязательно):"),
                 ("brand_color", "Цвет подключения (#RRGGBB):"),
-                ("proxy_url", "Индивидуальный прокси (SOCKS5/HTTP):"),
+                ("proxy_url", "Прокси подключения:"),
             ]:
                 ttk.Label(p_frame, text=label_text).grid(row=row, column=0, sticky="w", pady=2)
+                if key == "proxy_url":
+                    mode = _proxy_mode(plat_cfg.get(key, ""))
+                    mode_var = tk.StringVar(master=self, value=PROXY_MODE_LABELS[mode])
+                    combo = ttk.Combobox(
+                        p_frame,
+                        textvariable=mode_var,
+                        values=list(PROXY_MODE_LABELS.values()),
+                        state="readonly",
+                        width=26,
+                    )
+                    combo.grid(row=row, column=1, sticky="ew", padx=5, pady=2)
+                    proxy_var = tk.StringVar(
+                        master=self,
+                        value=str(plat_cfg.get(key, "")) if mode == "custom" else "",
+                    )
+                    proxy_entry = ttk.Entry(p_frame, textvariable=proxy_var, width=35)
+                    proxy_entry.grid(row=row, column=2, sticky="ew", padx=5, pady=2)
+                    proxy_entry.configure(state="normal" if mode == "custom" else "disabled")
+                    combo.bind(
+                        "<<ComboboxSelected>>",
+                        lambda _event, mode_var=mode_var, entry=proxy_entry:
+                            entry.configure(state="normal" if mode_var.get() == PROXY_MODE_LABELS["custom"] else "disabled"),
+                    )
+                    self.platform_entries[instance_id]["proxy_mode"] = mode_var
+                    self.platform_entries[instance_id][key] = proxy_var
+                    row += 1
+                    continue
                 var = tk.StringVar(master=self, value=str(plat_cfg.get(key, "")))
                 ttk.Entry(p_frame, textvariable=var, width=45).grid(
                     row=row, column=1, sticky="ew", padx=5, pady=2
@@ -740,6 +837,7 @@ class SettingsTab(ttk.Frame):
                 self.platform_entries[instance_id][key] = var
                 row += 1
             p_frame.columnconfigure(1, weight=1)
+            p_frame.columnconfigure(2, weight=2)
 
     def _toggle_ds_visibility(self):
         """Переключает скрытие/показ Discord Webhook URL."""
@@ -1675,6 +1773,14 @@ class SettingsTab(ttk.Frame):
         for child in widget.winfo_children():
             self._bind_mouse_wheel(child, canvas)
 
+    def _update_global_proxy_entry(self):
+        if not hasattr(self, "entry_proxy"):
+            return
+        custom_label = PROXY_MODE_LABELS["custom"]
+        self.entry_proxy.configure(
+            state="normal" if self.proxy_mode_var.get() == custom_label else "disabled"
+        )
+
     def save_settings(self):
         self.btn_save.config(state="disabled")
         try:
@@ -1692,7 +1798,16 @@ class SettingsTab(ttk.Frame):
             new_config = dict(old_config)
             new_config["platforms"] = copy.deepcopy(old_config.get("platforms", {}))
             new_config["app"]["check_interval"] = check_interval
-            new_config["app"]["proxy_url"] = self.proxy_var.get().strip()
+            selected_proxy_mode = next(
+                (mode for mode, label in PROXY_MODE_LABELS.items() if self.proxy_mode_var.get() == label),
+                "system",
+            )
+            if selected_proxy_mode == "custom" and not self.proxy_var.get().strip():
+                messagebox.showerror("Прокси", "Укажите адрес глобального прокси или выберите другой режим.")
+                return
+            new_config["app"]["proxy_url"] = _proxy_config_value(
+                selected_proxy_mode, self.proxy_var.get()
+            )
 
             if hasattr(self, "overlay_token_var"):
                 new_config["app"]["overlay_token"] = self.overlay_token_var.get().strip()
@@ -1749,6 +1864,18 @@ class SettingsTab(ttk.Frame):
 
                 for key, var in vars_dict.items():
                     if key != "enabled":
+                        if key == "proxy_mode":
+                            continue
+                        if key == "proxy_url":
+                            mode = next(
+                                (mode for mode, label in PROXY_MODE_LABELS.items() if vars_dict["proxy_mode"].get() == label),
+                                "system",
+                            )
+                            if mode == "custom" and not var.get().strip():
+                                messagebox.showerror("Прокси", f"Укажите адрес прокси для подключения {plat_name}.")
+                                return
+                            plat_cfg[key] = _proxy_config_value(mode, var.get())
+                            continue
                         if isinstance(var, tk.Text):
                             try:
                                 custom_config = json.loads(var.get("1.0", tk.END))

@@ -36,7 +36,7 @@ class TwitchHelixClient:
             await self.plugin._ensure_token_valid()
 
         try:
-            async with http_client.create_client(timeout=15.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=15.0) as client:
                 headers = self.headers if self.plugin.token else {}
                 url = f"https://api.twitch.tv/helix/streams?user_login={target_slug}"
                 resp = await client.get(url, headers=headers)
@@ -79,13 +79,13 @@ class TwitchHelixClient:
         return status
 
     async def update_title(self, title: str) -> str:
-        async with http_client.create_client() as client:
+        async with http_client.create_client(proxy_url=self.plugin.proxy_url) as client:
             url = f"https://api.twitch.tv/helix/channels?broadcaster_id={self.plugin.broadcaster_id}"
             resp = await client.patch(url, headers=self.headers, json={"title": title})
             return "Twitch: Заголовок изменен" if resp.status_code == 204 else f"Twitch Ошибка: {resp.text}"
 
     async def update_game(self, game_name: str) -> str:
-        async with http_client.create_client() as client:
+        async with http_client.create_client(proxy_url=self.plugin.proxy_url) as client:
             game_id = await self.get_game_id(game_name, client)
             if not game_id:
                 return f"Twitch: Игра '{game_name}' не найдена"
@@ -95,7 +95,7 @@ class TwitchHelixClient:
 
     async def pin_message(self, message_id: str, duration: int = None) -> bool:
         try:
-            async with http_client.create_client() as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url) as client:
                 url = "https://api.twitch.tv/helix/chat/pins"
                 params = {
                     "broadcaster_id": self.plugin.broadcaster_id,
@@ -113,7 +113,7 @@ class TwitchHelixClient:
 
     async def delete_message(self, message_id: str) -> bool:
         try:
-            async with http_client.create_client() as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url) as client:
                 url = "https://api.twitch.tv/helix/moderation/chat"
                 params = {
                     "broadcaster_id": self.plugin.broadcaster_id,
@@ -128,7 +128,7 @@ class TwitchHelixClient:
 
     async def ban_user(self, user_id: str, reason: str = "", duration: int = None) -> bool:
         try:
-            async with http_client.create_client() as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url) as client:
                 url = "https://api.twitch.tv/helix/moderation/bans"
                 params = {
                     "broadcaster_id": self.plugin.broadcaster_id,

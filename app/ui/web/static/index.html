@@ -3,6 +3,7 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#11111b">
     <title>StreamTail</title><link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
@@ -24,5 +25,6 @@
 <aside class="sidebar"><h2>StreamTail</h2><p class="muted">Веб-версия заменяет desktop-интерфейс без Tkinter. Все функции доступны через вкладки.</p><a id="dashboard-public-sidebar" href="https://pub.cmdev.pw/StreamTail/dashboard.html" target="_blank" rel="noopener noreferrer">Открыть публичную панель</a><a id="overlay-public-sidebar" href="https://pub.cmdev.pw/StreamTail/overlay.html" target="_blank" rel="noopener noreferrer">Открыть публичный чат-оверлей</a><a href="/docs" target="_blank">Документация API</a><p class="muted">Публичная страница ждёт запуска StreamTail и затем загружает актуальную версию интерфейса с компьютера.</p></aside>
 </main>
 <dialog id="platform-dialog" class="platform-dialog"><div class="dialog-head"><h2 id="dialog-title"></h2><button id="dialog-close" class="secondary">Закрыть</button></div><div id="platform-dialog-body"></div></dialog>
+<div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 <script src="/static/app.js"></script>
 </body></html>

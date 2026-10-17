@@ -20,6 +20,12 @@ class BasePlugin(ABC):
         self.instance_id: str = self.name.lower()
         self._cached_photo_icon: ImageTk.PhotoImage | None = None
 
+    @property
+    def proxy_url(self) -> str | None:
+        """Прокси этого инстанса: platforms.<instance_id>.proxy_url -> platforms.<тип>.proxy_url -> глобальный."""
+        from app.utils import http_client
+        return http_client.get_proxy_settings(self.instance_id)
+
     def enable(self) -> None:
         self.enabled = True
 

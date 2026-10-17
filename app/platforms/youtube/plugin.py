@@ -272,7 +272,7 @@ class YouTubePlugin(BasePlugin):
             )
             return False
 
-    async def _force_token_refresh(self, force: bool = False, rejected_token: str | None = None) -> bool:
+    async def _force_token_refresh(self, force: bool = True, rejected_token: str | None = None) -> bool:
         async with self._token_refresh_lock:
             if rejected_token and self.token != rejected_token:
                 return True
@@ -429,11 +429,9 @@ class YouTubePlugin(BasePlugin):
             return "YouTube: Трансляция не найдена"
         return await self.api_client.update_title(bid, title)
 
-    async def set_game(self, game: str) -> str:
-        if not self.token:
-            return "YouTube: Нет токена"
-        await self._ensure_token_valid()
-
+    @staticmethod
+    def _category_id_for(game: str) -> str:
+        """Название категории/игры (или числовой ID) -> categoryId YouTube. По умолчанию 20 (Gaming)."""
         categories_map = {
             "gaming": "20", "games": "20", "игры": "20",
             "people": "22", "blogs": "22", "блоги": "22",
@@ -443,15 +441,20 @@ class YouTubePlugin(BasePlugin):
             "tech": "28", "science": "28", "наука": "28", "технологии": "28"
         }
 
-        normalized = game.lower().strip()
-        category_id = "20"
+        normalized = str(game or "").lower().strip()
+        if normalized.isdigit():
+            return normalized
         for k, v in categories_map.items():
             if k in normalized:
-                category_id = v
-                break
+                return v
+        return "20"
 
-        if normalized.isdigit():
-            category_id = normalized
+    async def set_game(self, game: str) -> str:
+        if not self.token:
+            return "YouTube: Нет токена"
+        await self._ensure_token_valid()
+
+        category_id = self._category_id_for(game)
 
         bid = await self.chat_client._resolve_broadcast_id()
         if not bid:
@@ -464,7 +467,8 @@ class YouTubePlugin(BasePlugin):
         if not self.token:
             return {"success": False, "error": "YouTube: Требуется авторизация"}
         await self._ensure_token_valid()
-        return await self.api_client.create_broadcast(title, game, description, stream_id, latency, is_shorts)
+        category_id = self._category_id_for(game) if str(game or "").strip() else ""
+        return await self.api_client.create_broadcast(title, category_id, description, stream_id, latency, is_shorts)
 
     async def publish_stream(self) -> str:
         if not self.token:
@@ -484,11 +488,11 @@ class YouTubePlugin(BasePlugin):
             return "YouTube: Трансляция не найдена"
         return await self.api_client.stop_broadcast(bid)
 
-    async def upload_thumbnail(self, image_path: str) -> str:
+    async def upload_thumbnail(self, image_path: str, broadcast_id: str | None = None) -> str:
         if not self.token:
             return "YouTube: Требуется авторизация"
         await self._ensure_token_valid()
-        bid = await self.chat_client._resolve_broadcast_id()
+        bid = broadcast_id or await self.chat_client._resolve_broadcast_id()
         if not bid:
             return "YouTube: Трансляция не найдена"
         return await self.api_client.upload_thumbnail_image(bid, image_path)
@@ -502,7 +506,7 @@ class YouTubePlugin(BasePlugin):
             return "YouTube Owner"
 
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
                 resp = await self.api_client._get(
                     client,
                     "channels.list(mine=true)",

@@ -3,6 +3,7 @@ import time
 from pathlib import Path
 from app.utils.paths import get_app_data_dir
 from app.utils.logger import logger
+from app.utils.log_redact import redact as _redact_text
 
 # Run id per process start
 _RUN_ID = time.strftime("%Y%m%d_%H%M%S")
@@ -29,8 +30,11 @@ def _sanitize_for_raw(payload):
                 else:
                     out[k] = sanitize(v)
             return out
-        elif isinstance(obj, list):
+        elif isinstance(obj, (list, tuple)):
             return [sanitize(x) for x in obj]
+        elif isinstance(obj, str):
+            # строки целиком (сырой JSON / IRC-строки) тоже могут содержать токены
+            return _redact_text(obj)
         else:
             return obj
 
@@ -134,7 +138,7 @@ def write_raw(platform: str, payload, event: str | None = None, redact: bool = T
                 line = {
                     "ts": int(time.time() * 1000),
                     "event": event or "raw",
-                    "payload_repr": repr(payload)
+                    "payload_repr": _redact_text(repr(payload)) if redact else repr(payload)
                 }
                 f.write(json.dumps(line, ensure_ascii=False) + "\n")
     except Exception as e:

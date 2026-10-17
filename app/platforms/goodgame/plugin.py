@@ -72,7 +72,7 @@ class GoodGamePlugin(BasePlugin):
 
         if self.token:
             try:
-                async with http_client.create_client(timeout=15.0) as client:
+                async with http_client.create_client(proxy_url=self.proxy_url, timeout=15.0) as client:
                     resp = await client.get("https://goodgame.ru/api/4/user", headers=self.headers)
                     if resp.status_code == 200:
                         data = resp.json()
@@ -214,7 +214,7 @@ class GoodGamePlugin(BasePlugin):
         }
 
         try:
-            async with http_client.create_client() as client:
+            async with http_client.create_client(proxy_url=self.proxy_url) as client:
                 if slug:
                     url = f"https://goodgame.ru/api/4/users/{slug}/stream"
                     resp = await client.get(url, headers=headers)
@@ -262,7 +262,7 @@ class GoodGamePlugin(BasePlugin):
         await self._ensure_token_valid()
 
         try:
-            async with http_client.create_client() as client:
+            async with http_client.create_client(proxy_url=self.proxy_url) as client:
                 stream_id = await self._get_stream_id(client)
                 if not stream_id:
                     return "GoodGame: Не удалось определить ID трансляции"
@@ -277,7 +277,7 @@ class GoodGamePlugin(BasePlugin):
         await self._ensure_token_valid()
 
         try:
-            async with http_client.create_client() as client:
+            async with http_client.create_client(proxy_url=self.proxy_url) as client:
                 search_url = "https://goodgame.ru/api/4/games"
                 search_resp = await client.get(search_url, params={"query": game}, headers=self.headers)
                 game_id = None

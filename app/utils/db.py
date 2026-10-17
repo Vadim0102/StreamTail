@@ -1,3 +1,4 @@
+import copy
 import json
 import sqlite3
 import threading
@@ -95,11 +96,12 @@ class DatabaseManager:
 
     def get_setting(self, key: str, default: Any = None) -> Any:
         self.init_db()
-        return self._settings_cache.get(key, default)
+        # deepcopy: иначе вызывающий код мутирует кэш по ссылке (и set_token/set_setting считают, что менять нечего)
+        return copy.deepcopy(self._settings_cache.get(key, default))
 
     def set_setting(self, key: str, value: Any) -> None:
         self.init_db()
-        self._settings_cache[key] = value
+        self._settings_cache[key] = copy.deepcopy(value)
         val_str = json.dumps(value, ensure_ascii=False)
         encrypted = crypto.encrypt_text(val_str)
 
@@ -113,11 +115,11 @@ class DatabaseManager:
 
     def get_token(self, platform: str) -> dict[str, Any] | None:
         self.init_db()
-        return self._tokens_cache.get(platform)
+        return copy.deepcopy(self._tokens_cache.get(platform))
 
     def set_token(self, platform: str, data: dict[str, Any]) -> None:
         self.init_db()
-        self._tokens_cache[platform] = data
+        self._tokens_cache[platform] = copy.deepcopy(data)
         val_str = json.dumps(data, ensure_ascii=False)
         encrypted = crypto.encrypt_text(val_str)
 

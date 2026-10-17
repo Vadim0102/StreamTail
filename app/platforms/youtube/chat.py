@@ -10,6 +10,7 @@ from app.core.schemas import ChatMessage, ChatAuthor
 from app.utils import http_client
 from app.utils.logger import logger
 from app.utils import raw_log
+from app.utils.emotes import build_emote_img, replace_emote_substrings
 from app.platforms.youtube.api_quota import quota_error
 
 
@@ -30,7 +31,7 @@ def _extract_youtube_message_text(c, emotes_cache: dict = None) -> str:
                     if emotes_cache is not None:
                         emotes_cache[e_name] = e_url
                         emotes_cache[f":{clean_name}:"] = e_url
-                    parts.append(f'<img src="{e_url}" class="chat-emote" alt=":{clean_name}:" title="{clean_name}">')
+                    parts.append(build_emote_img(e_url, clean_name))
                 else:
                     parts.append(f":{clean_name}:")
         if parts:
@@ -40,6 +41,7 @@ def _extract_youtube_message_text(c, emotes_cache: dict = None) -> str:
         message_text = getattr(c, "message", "")
 
     if hasattr(c, "emotes") and c.emotes:
+        local_emotes: dict = {}
         for e in c.emotes:
             if isinstance(e, dict):
                 e_name = e.get("name") or ""
@@ -54,11 +56,12 @@ def _extract_youtube_message_text(c, emotes_cache: dict = None) -> str:
                     emotes_cache[e_name] = e_url
                     emotes_cache[f":{clean_name}:"] = e_url
 
-                img_tag = f'<img src="{e_url}" class="chat-emote" alt=":{clean_name}:" title="{clean_name}">'
-                if e_name in message_text:
-                    message_text = message_text.replace(e_name, img_tag)
-                elif f":{clean_name}:" in message_text:
-                    message_text = message_text.replace(f":{clean_name}:", img_tag)
+                local_emotes[e_name] = e_url
+                local_emotes[f":{clean_name}:"] = e_url
+
+        # Один проход вне уже готовых <img>: раньше повторный str.replace по двум ключам
+        # на один смайл вкладывал <img> внутрь alt="..." предыдущего тега.
+        message_text = replace_emote_substrings(message_text, local_emotes)
 
     return message_text
 
@@ -105,7 +108,10 @@ class YouTubeChatClient:
 
         asyncio.create_task(self._load_initial_history())
 
-        self._thread = threading.Thread(target=self._chat_thread_loop, daemon=True)
+        # Свой stop_event на каждый поток: иначе при быстром stop()->start() старый поток,
+        # проснувшись, видел _chat_running=True и работал параллельно с новым
+        self._thread_stop = threading.Event()
+        self._thread = threading.Thread(target=self._chat_thread_loop, args=(self._thread_stop,), daemon=True)
         self._thread.start()
 
         self._api_poll_task = asyncio.create_task(self._api_chat_poll_loop())
@@ -115,6 +121,9 @@ class YouTubeChatClient:
     async def stop(self):
         self._chat_running = False
         self._pytchat_active = False
+        stop_event = getattr(self, "_thread_stop", None)
+        if stop_event is not None:
+            stop_event.set()
         if self._api_poll_task:
             self._api_poll_task.cancel()
             self._api_poll_task = None
@@ -218,13 +227,7 @@ class YouTubeChatClient:
             msg_id = item.get("id", "")
 
             if self._youtube_emotes_cache and msg_text:
-                for e_name, e_url in self._youtube_emotes_cache.items():
-                    clean_name = e_name.strip(":")
-                    img_tag = f'<img src="{e_url}" class="chat-emote" alt=":{clean_name}:" title="{clean_name}">'
-                    if e_name in msg_text:
-                        msg_text = msg_text.replace(e_name, img_tag)
-                    elif f":{clean_name}:" in msg_text:
-                        msg_text = msg_text.replace(f":{clean_name}:", img_tag)
+                msg_text = replace_emote_substrings(msg_text, self._youtube_emotes_cache)
 
             return ChatMessage(
                 id=msg_id,
@@ -347,12 +350,12 @@ class YouTubeChatClient:
         if bus:
             bus.emit("chat.message_received", msg.to_dict())
 
-    def _chat_thread_loop(self):
+    def _chat_thread_loop(self, stop_event: threading.Event):
         last_logged_bid = None
         failed_attempts = 0
         first_poll_ever = True
 
-        while self._chat_running:
+        while not stop_event.is_set():
             broadcast_id = ""
             resolve_retry_delay = 10
             try:
@@ -376,11 +379,11 @@ class YouTubeChatClient:
                         f"Повтор через {resolve_retry_delay}с..."
                     )
                 failed_attempts += 1
-                time.sleep(resolve_retry_delay)
+                stop_event.wait(resolve_retry_delay)
                 continue
 
             if self.plugin.api_client.ended_broadcast_id == broadcast_id:
-                time.sleep(10)
+                stop_event.wait(10)
                 continue
 
             if broadcast_id != last_logged_bid:
@@ -391,7 +394,7 @@ class YouTubeChatClient:
             httpx_client = None
             try:
                 # Маршрутизируем pytchat через прокси-сервер (socks5/http) при его наличии
-                proxy_url = http_client.get_proxy_settings()
+                proxy_url = http_client.get_proxy_settings(self.plugin.instance_id)
                 client_kwargs = {
                     "follow_redirects": True,
                     "timeout": httpx.Timeout(15.0, connect=10.0, read=15.0)
@@ -408,7 +411,7 @@ class YouTubeChatClient:
 
                 poll_count = 0
 
-                while self._chat_running and chat.is_alive():
+                while not stop_event.is_set() and chat.is_alive():
                     selected_id = self.plugin.broadcast_id
                     if (
                         (len(selected_id) == 11 and selected_id != broadcast_id)
@@ -434,7 +437,7 @@ class YouTubeChatClient:
                         first_poll_ever = False
 
                     poll_count += 1
-                    time.sleep(0.2)
+                    stop_event.wait(0.2)
 
                 self._pytchat_active = False
 
@@ -461,11 +464,11 @@ class YouTubeChatClient:
                     except Exception:
                         pass
 
-            if not self._chat_running:
+            if stop_event.is_set():
                 break
 
             sleep_time = 15 if failed_attempts > 0 else 5
-            time.sleep(sleep_time)
+            stop_event.wait(sleep_time)
 
     async def _api_chat_poll_loop(self):
         """Резервный опрос чата через официальный YouTube Data API v3 (liveChat/messages)."""
@@ -508,7 +511,7 @@ class YouTubeChatClient:
 
                 await self.plugin._ensure_token_valid()
 
-                async with http_client.create_client(timeout=10.0) as client:
+                async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                     url = "https://youtube.googleapis.com/youtube/v3/liveChat/messages"
                     params = {
                         "liveChatId": live_chat_id,

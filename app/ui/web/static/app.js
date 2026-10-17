@@ -1,4 +1,16 @@
 const $ = id => document.getElementById(id);
+function notify(message, type) {
+    const text = String(message ?? "");
+    const kind = type || (/(ошибк|не удалось|не удалас|введите|разрешите|отказал|HTTP \d|failed|error)/i.test(text) ? "error" : "ok");
+    const stack = $("toast-stack");
+    if (!stack) { console.log(text); return; }
+    const el = document.createElement("div");
+    el.className = `toast ${kind}`; el.textContent = text; el.onclick = () => el.remove();
+    stack.appendChild(el);
+    while (stack.children.length > 4) stack.firstChild.remove();
+    setTimeout(() => el.remove(), Math.min(12000, 3500 + text.length * 45));
+}
+let settingsDirty = false, reconnectTimer = null;
 const token = $("token");
 const queryToken = new URLSearchParams(location.search).get("token") || "";
 token.value = queryToken || localStorage.getItem("streamtail-token") || "";
@@ -32,7 +44,7 @@ async function request(path, options = {}) {
     return response.json();
 }
 async function accessRequest(path) {
-    const response = await fetch(path, { method: "POST" });
+    const response = await fetch(api(path), { method: "POST" });
     if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || `HTTP ${response.status}`);
     return response.json();
 }
@@ -51,7 +63,8 @@ function renderChatText(value) {
         "static-cdn.jtvnw.net", "cdn.7tv.app", "cdn.betterttv.net",
         "cdn.frankerfacez.com", "static.frankerfacez.com", "static.goodgame.ru",
         "live.vkvideo.ru", "vkuserlive.ru", "userapi.com", "vk.com",
-        "ytimg.com", "googleusercontent.com", "ggpht.com"
+        "ytimg.com", "googleusercontent.com", "ggpht.com",
+        "files.kick.com", "kick.com"
     ];
     const isAllowedEmoteUrl = rawUrl => {
         try {
@@ -74,17 +87,23 @@ function renderChatText(value) {
         part.startsWith('<img class="chat-emote"') ? part : escapeHtml(part)
     ).join("");
 }
+function markMessageDeleted(message) {
+    message.style.opacity = "0.45";
+    message.style.textDecoration = "line-through";
+    message.querySelectorAll(".moderation button").forEach(button => { button.disabled = true; });
+}
 function showTab(name) {
     document.querySelectorAll(".tab-content").forEach(el => el.classList.toggle("active", el.id === name));
     document.querySelectorAll(".tab").forEach(el => el.classList.toggle("active", el.dataset.tab === name));
 }
-document.querySelectorAll(".tab").forEach(button => button.onclick = () => { showTab(button.dataset.tab); if (button.dataset.tab === "settings") loadConfig(); if (button.dataset.tab === "auth") loadAuth(); });
+document.querySelectorAll(".tab").forEach(button => button.onclick = () => { showTab(button.dataset.tab); if (button.dataset.tab === "settings" && !(settingsDirty && configLoaded)) loadConfig(); if (button.dataset.tab === "auth") loadAuth(); });
 
 async function refresh() {
     try {
         const [status, platformData] = await Promise.all([request("/api/status"), request("/api/platforms")]);
         platforms = platformData.platforms || [];
-        $("platforms").innerHTML = platforms.map(item => {
+        const cardsBusy = $("platforms").contains(document.activeElement) && document.activeElement.matches("input:not([type=checkbox])");
+        if (!cardsBusy) $("platforms").innerHTML = platforms.map(item => {
             const instanceKey = item.name.toLowerCase(), platformType = instanceKey.split("__", 1)[0];
             const data = status[item.name] || {}, live = Boolean(data.is_live);
             if (data.title && streamDrafts.get(`${instanceKey}:title`) === data.title) streamDrafts.delete(`${instanceKey}:title`);
@@ -115,7 +134,7 @@ async function refresh() {
             try {
                 await request(`/api/platforms/${encodeURIComponent(platform)}/enabled`, { method: "POST", body: JSON.stringify({ enabled: input.checked }) });
                 await refresh();
-            } catch (error) { input.checked = !input.checked; alert(error.message); }
+            } catch (error) { input.checked = !input.checked; notify(error.message); }
             finally { input.disabled = false; }
         });
         const dashboardPublicOpen = $("dashboard-public-open");
@@ -127,14 +146,14 @@ async function refresh() {
             const card = button.closest(".platform");
             const title = card.querySelector("[data-stream-title]").value.trim();
             const game = card.querySelector("[data-stream-game]").value.trim();
-            if (!title && !game) return alert("Введите название или категорию.");
+            if (!title && !game) return notify("Введите название или категорию.");
             button.disabled = true;
             try {
                 const result = await request("/api/update", { method: "POST", body: JSON.stringify({ platform, title: title || null, game: game || null }) });
                 const messages = Object.values(result).filter(Boolean).join("\n");
-                if (messages) alert(messages);
+                if (messages) notify(messages);
                 await refresh();
-            } catch (error) { alert(error.message); }
+            } catch (error) { notify(error.message); }
             finally { button.disabled = false; }
         });
         document.querySelectorAll("[data-stream-manager]").forEach(button => button.onclick = () => openStreamManager(button.dataset.streamManager));
@@ -142,9 +161,9 @@ async function refresh() {
             button.disabled = true;
             try {
                 const result = await request(`/api/platforms/${encodeURIComponent(button.dataset.platform)}/streams/${button.dataset.streamAction}`, { method: "POST" });
-                alert(result.result || "Действие выполнено.");
+                notify(result.result || "Действие выполнено.");
                 await refresh();
-            } catch (error) { alert(error.message); }
+            } catch (error) { notify(error.message); }
             finally { button.disabled = false; }
         });
         $("live-count").textContent = platforms.filter(item => status[item.name]?.is_live).length;
@@ -164,15 +183,22 @@ async function refresh() {
 async function updateStream() {
     const title = $("title").value.trim(), game = $("game").value.trim();
     if (!title && !game) return;
-    try { await request("/api/update", { method: "POST", body: JSON.stringify({ title: title || null, game: game || null }) }); await refresh(); } catch (error) { alert(error.message); }
+    try { await request("/api/update", { method: "POST", body: JSON.stringify({ title: title || null, game: game || null }) }); await refresh(); } catch (error) { notify(error.message); }
+}
+function reconnectChat() {
+    clearTimeout(reconnectTimer);
+    const old = socket; socket = null;
+    if (old) { old.onclose = null; old.close(); }
+    connectChat();
 }
 function connectChat() {
     const scheme = location.protocol === "https:" ? "wss" : "ws";
-    socket = new WebSocket(`${scheme}://${location.host}/api/chat/ws?token=${encodeURIComponent(token.value.trim())}`);
-    socket.onopen = () => { $("connection").textContent = "подключено"; $("connection").classList.add("ok"); };
-    socket.onclose = () => { $("connection").textContent = "переподключение…"; $("connection").classList.remove("ok"); setTimeout(connectChat, 3000); };
+    clearTimeout(reconnectTimer);
+    const ws = socket = new WebSocket(`${scheme}://${location.host}/api/chat/ws?token=${encodeURIComponent(token.value.trim())}`);
+    ws.onopen = () => { $("connection").textContent = "подключено"; $("connection").classList.add("ok"); };
+    ws.onclose = () => { if (socket !== ws) return; $("connection").textContent = "переподключение…"; $("connection").classList.remove("ok"); reconnectTimer = setTimeout(connectChat, 3000); };
     const messageElementId = (platform, id) => `chat-${encodeURIComponent(platform)}-${encodeURIComponent(id)}`;
-    socket.onmessage = event => {
+    ws.onmessage = event => {
         const data = JSON.parse(event.data);
         if (data.action === "update_id") {
             const message = $(messageElementId(String(data.platform || "").toLowerCase(), data.old_id));
@@ -182,6 +208,19 @@ function connectChat() {
                     button.dataset.id = data.new_id;
                 });
             }
+            return;
+        }
+        if (data.action === "delete") {
+            const message = $(messageElementId(String(data.platform || "").toLowerCase(), data.msg_id));
+            if (message) markMessageDeleted(message);
+            return;
+        }
+        if (data.action === "ban_user") {
+            const banPlatform = String(data.platform || "").toLowerCase();
+            const banUser = String(data.username || "").toLowerCase();
+            document.querySelectorAll("#messages .message").forEach(message => {
+                if (message.dataset.platform === banPlatform && message.dataset.author === banUser) markMessageDeleted(message);
+            });
             return;
         }
         if (!data.id || data.is_history || data.action) return;
@@ -194,6 +233,8 @@ function connectChat() {
         const platformInfo = platforms.find(item => item.name.toLowerCase() === platformName);
         const channel = platformInfo?.channel || "";
         line.className = `message platform-${platformType}`;
+        line.dataset.platform = platformName;
+        line.dataset.author = String(data.author?.name || "Аноним").toLowerCase();
         const platform = escapeHtml(platformName), userId = escapeHtml(data.author?.id || data.author?.name || "");
         const authorName = data.author?.name || "Аноним";
         const badges = Array.isArray(data.author?.badges) ? data.author.badges.map(badge => {
@@ -205,8 +246,13 @@ function connectChat() {
         const platformColor = platformInfo?.color || platformStyle[platformType]?.color || "#89b4fa";
         line.style.setProperty("--brand", platformColor);
         line.innerHTML = `<div class="message-main"><span class="message-platform" title="${escapeHtml(platformInfo?.label || platformType)}">${platformIcon(platformType, "platform-icon", platformColor)}${channel ? `<span class="message-channel">${escapeHtml(channel)}</span>` : ""}</span><span class="message-copy"><b>${escapeHtml(authorName)}</b>${badges}<span class="message-text">${renderChatText(data.text || "")}</span></span></div><span class="moderation"><button data-action="delete" data-platform="${platform}" data-id="${escapeHtml(data.id)}" title="Удалить">×</button><button data-action="timeout" data-platform="${platform}" data-id="${userId}" title="Таймаут">T</button><button data-action="ban" data-platform="${platform}" data-id="${userId}" title="Бан">B</button></span>`;
-        $("messages").appendChild(line); $("messages").scrollTop = $("messages").scrollHeight;
+        const box = $("messages");
+        const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 90;
+        box.appendChild(line);
+        while (box.children.length > 500) box.firstChild.remove();
+        if (stick) box.scrollTop = box.scrollHeight;
         line.querySelectorAll("[data-action]").forEach(button => button.onclick = () => {
+            if (button.dataset.action === "ban" && !confirm(`Забанить «${authorName}» на ${platformName}?`)) return;
             socket.send(JSON.stringify({ action: button.dataset.action, platform: button.dataset.platform, ...(button.dataset.action === "delete" ? { msg_id: button.dataset.id } : { user_id: button.dataset.id, duration: 600 }) }));
         });
     };
@@ -268,13 +314,16 @@ async function loadConfig() {
         $("profiles").innerHTML = data.profiles.map(p => `<option ${p === data.active_profile ? "selected" : ""}>${escapeHtml(p)}</option>`).join("");
         renderDesktopSettings();
         renderSettings();
+        settingsDirty = false;
     } catch (error) { $("config-editor").value = error.message; }
 }
+$("settings").addEventListener("input", event => { if (event.target.closest("[data-config-path], #config-editor, #hide-to-tray, #hide-from-capture, #desktop-theme, [data-tts-voice]")) settingsDirty = true; });
+$("settings").addEventListener("change", event => { if (event.target.closest("[data-tts-enabled], [data-config-path], #desktop-theme, #hide-to-tray, #hide-from-capture")) settingsDirty = true; });
 async function openPublicOverlay(event) {
     event.preventDefault();
     const popup = window.open("about:blank", "_blank");
     if (!popup) {
-        alert("Разрешите всплывающие окна, чтобы открыть публичный оверлей.");
+        notify("Разрешите всплывающие окна, чтобы открыть публичный оверлей.");
         return;
     }
     if (!configLoaded) await loadConfig();
@@ -291,22 +340,22 @@ async function openPublicOverlay(event) {
         popup.location.replace(url.href);
     } catch (error) {
         popup.close();
-        alert(`Не удалось открыть публичный оверлей: ${error.message}`);
+        notify(`Не удалось открыть публичный оверлей: ${error.message}`);
     }
 }
 ["overlay-public-nav", "overlay-public-sidebar", "dashboard-public-nav", "dashboard-public-sidebar"].forEach(id =>
     $(id)?.addEventListener("click", openPublicOverlay)
 );
 async function saveConfig() {
-    if (!configLoaded) return alert("Настройки ещё не загружены.");
-    try { const parsed = JSON.parse($("config-editor").value); await request("/api/config", { method: "PUT", body: JSON.stringify({ config: parsed, ui_preferences: uiPreferences }) }); configData = parsed; await refresh(); alert("Настройки сохранены"); } catch (error) { alert(`Ошибка настроек: ${error.message}`); }
+    if (!configLoaded) return notify("Настройки ещё не загружены.");
+    try { const parsed = JSON.parse($("config-editor").value); await request("/api/config", { method: "PUT", body: JSON.stringify({ config: parsed, ui_preferences: uiPreferences }) }); configData = parsed; await refresh(); notify("Настройки сохранены"); } catch (error) { notify(`Ошибка настроек: ${error.message}`); }
 }
 const configLabels = {
     enabled: "Платформа включена", client_id: "OAuth Client ID", client_secret: "OAuth Client Secret",
     twitch: "Twitch", youtube: "YouTube", livevk: "VK Live", kick: "Kick", goodgame: "GoodGame", rutube: "RUTUBE",
     token: "Токен / Cookies", channel: "Имя канала или @handle", channel_id: "Имя канала или ID",
     owner_id: "Имя канала или Owner ID", broadcast_id: "ID выбранного видео/стрима",
-    proxy_url: "Индивидуальный прокси (HTTP / SOCKS5)", check_interval: "Интервал проверки статуса (сек)",
+    proxy_url: "Глобальный прокси (HTTP / SOCKS5)", check_interval: "Интервал проверки статуса (сек)",
     overlay_token: "Секретный токен оверлея", remote_overlay_url: "URL удалённого оверлея",
     discord_webhook_url: "Discord Webhook URL", telegram_bot_token: "Telegram Bot Token",
     telegram_chat_id: "Telegram Chat ID / канал", template: "Шаблон",
@@ -322,7 +371,7 @@ const configLabels = {
 };
 function configPathAttr(path) { return `data-config-path="${escapeHtml(JSON.stringify(path))}"`; }
 function renderDesktopSettings() {
-    $("desktop-settings").innerHTML = `<section class="platform-config"><h4>Поведение desktop-приложения</h4><div class="platform-config-grid">
+    $("desktop-settings").innerHTML = `<section class="platform-config"><div class="platform-config-grid">
         <label class="config-field config-field-wide"><span><input id="hide-to-tray" type="checkbox" ${uiPreferences.hide_to_tray ? "checked" : ""}> Сворачивать в трей при закрытии окна</span></label>
         <label class="config-field config-field-wide"><span><input id="hide-from-capture" type="checkbox" ${uiPreferences.hide_from_capture ? "checked" : ""}> Скрывать окна desktop-приложения от захвата (Windows)</span></label>
         <label class="config-field"><span>Тема desktop-интерфейса</span><select id="desktop-theme">${themeOptions.map(name => `<option ${name === uiPreferences.theme_name ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")}</select></label>
@@ -386,7 +435,7 @@ function renderOverlayLinks() {
     refreshOverlayLinks();
     $("overlay-links").querySelectorAll("[data-copy-overlay]").forEach(button => button.onclick = async () => {
         try { await navigator.clipboard.writeText($(button.dataset.copyOverlay).value); }
-        catch (error) { alert(`Не удалось скопировать ссылку: ${error.message}`); }
+        catch (error) { notify(`Не удалось скопировать ссылку: ${error.message}`); }
     });
     $("overlay-public-open").onclick = openPublicOverlay;
     $("dock-public-open").onclick = openPublicOverlay;
@@ -405,17 +454,39 @@ function renderOverlayLinks() {
     }));
 }
 function renderConfigField(path, key, value, section) {
-    const labelText = key === "proxy_url" && section === "tts"
-        ? "Прокси для TTS (только HTTP/HTTPS)"
+    const labelText = key === "proxy_url"
+        ? section === "tts"
+            ? "Прокси для TTS (только HTTP/HTTPS)"
+            : section === "app"
+                ? "Глобальный прокси (HTTP / SOCKS5)"
+                : "Индивидуальный прокси (HTTP / SOCKS5)"
         : configLabels[key] || key.replaceAll("_", " ");
     const label = escapeHtml(labelText);
     const attrs = configPathAttr(path);
+    if (key === "proxy_url") {
+        const rawProxy = String(value ?? "").trim().replace(/^(['"])(.*)\1$/, "$2").trim();
+        const mode = !rawProxy ? "system"
+            : ["none", "-", "disabled", "откл", "0"].includes(rawProxy.toLowerCase()) ? "direct"
+                : "custom";
+        const help = section === "app"
+            ? "По умолчанию используются системные настройки прокси. «Без прокси» подключается напрямую."
+            : "По умолчанию подключение наследует глобальные настройки, а при их отсутствии — системные.";
+        return `<div class="config-field proxy-config-field"><span>${label}</span><select ${attrs} data-config-type="proxy-mode" data-proxy-selector>
+            <option value="system" ${mode === "system" ? "selected" : ""}>Системный / по умолчанию</option>
+            <option value="direct" ${mode === "direct" ? "selected" : ""}>Без прокси</option>
+            <option value="custom" ${mode === "custom" ? "selected" : ""}>Свой прокси</option>
+        </select><input data-proxy-custom type="text" value="${mode === "custom" ? escapeHtml(rawProxy) : ""}" placeholder="http://host:port или socks5://host:port" ${mode !== "custom" ? "hidden" : ""}>
+        <small class="muted">${help}</small></div>`;
+    }
     if (key === "brand_color" || key === "color") {
         const color = /^#[0-9a-fA-F]{6}$/.test(value || "") ? value : "#89b4fa";
         return `<label class="config-field"><span>${label}</span><input ${attrs} data-config-type="string" type="color" value="${color}"></label>`;
     }
     if (section === "tts" && key === "voice") {
-        return `<label class="config-field"><span>${label}</span><select ${attrs}>${ttsVoices.map(voice =>
+        // Сохранённый голос (например "ru" у Google TTS) нет в списке Edge — добавляем его, иначе select молча подменит значение первым голосом
+        const savedVoiceOption = value && !ttsVoices.some(voice => voice.name === value)
+            ? `<option value="${escapeHtml(value)}" selected>${escapeHtml(value)} (сохранённый голос)</option>` : "";
+        return `<label class="config-field"><span>${label}</span><select ${attrs}>${savedVoiceOption}${ttsVoices.map(voice =>
             `<option value="${escapeHtml(voice.name)}" ${voice.name === value ? "selected" : ""}>${escapeHtml(`${voice.name} (${voice.locale}, ${voice.gender})`)}</option>`
         ).join("") || `<option value="${escapeHtml(value || "ru-RU-DmitryNeural")}" selected>${escapeHtml(value || "ru-RU-DmitryNeural")}</option>`}</select></label>`;
     }
@@ -437,7 +508,8 @@ function renderConfigField(path, key, value, section) {
     const isSecret = /secret|password|token|key|webhook/i.test(key);
     const isWide = isCookie || key === "template" || key === "regex_filter" || key === "blacklisted_users";
     if (isCookie) {
-        return `<div class="config-field config-field-wide"><span>${label}</span><div class="cookie-field"><textarea ${attrs} data-config-type="string" class="secret-field" rows="4" aria-label="${label}" placeholder="Вставьте cookies или токен">${escapeHtml(value ?? "")}</textarea><button type="button" class="secondary" data-toggle-cookie>Показать</button><small class="muted">Можно вставить строку cookies целиком или токен. Данные сохраняются в настройках текущего профиля.</small></div></div>`;
+        const masked = value === "********";
+        return `<div class="config-field config-field-wide"><span>${label}</span><div class="cookie-field"><textarea ${attrs} data-config-type="string" class="secret-field" ${masked ? 'data-secret-preserve="true"' : ""} rows="4" aria-label="${label}" placeholder="${masked ? "Сохранённый секрет скрыт; оставьте пустым без изменений" : "Вставьте cookies или токен"}">${masked ? "" : escapeHtml(value ?? "")}</textarea><div class="secret-actions">${masked ? '<span class="secret-hidden-badge">Секрет сохранён · скрыт</span><button type="button" class="secondary" data-clear-secret>Удалить сохранённый секрет</button>' : '<button type="button" class="secondary" data-toggle-cookie>Показать</button>'}</div><small class="muted">${masked ? "Секрет хранится в настройках и не передаётся в интерфейс. Пустое поле оставляет его без изменений." : "Можно вставить строку cookies целиком или токен. Данные сохраняются в настройках текущего профиля."}</small></div></div>`;
     }
     if (isWide) {
         return `<label class="config-field config-field-wide"><span>${label}</span><textarea ${attrs} data-config-type="string" rows="${key === "template" ? 6 : 3}">${escapeHtml(value ?? "")}</textarea></label>`;
@@ -445,7 +517,8 @@ function renderConfigField(path, key, value, section) {
     const type = typeof value === "number" ? "number" : isSecret ? "password" : "text";
     const min = key === "check_interval" ? ' min="5"' : "";
     if (type === "password") {
-        return `<div class="config-field"><span>${label}</span><div class="secret-input"><input ${attrs}${min} data-config-type="string" type="password" value="${escapeHtml(value ?? "")}"><button type="button" class="secondary" data-toggle-secret>Показать</button></div></div>`;
+        const masked = value === "********";
+        return `<div class="config-field"><span>${label}</span><div class="secret-input"><input ${attrs}${min} data-config-type="string" ${masked ? 'data-secret-preserve="true"' : ""} type="password" value="${masked ? "" : escapeHtml(value ?? "")}" placeholder="${masked ? "Сохранённый секрет скрыт" : ""}">${masked ? '<span class="secret-hidden-badge">Сохранён · скрыт</span><button type="button" class="secondary" data-clear-secret>Удалить</button>' : '<button type="button" class="secondary" data-toggle-secret>Показать</button>'}</div>${masked ? '<small class="muted">Пустое поле оставляет сохранённый секрет без изменений.</small>' : ""}</div>`;
     }
     return `<label class="config-field"><span>${label}</span><input ${attrs}${min} data-config-type="${type === "number" ? "number" : "string"}" type="${type}" value="${escapeHtml(value ?? "")}"></label>`;
 }
@@ -453,7 +526,7 @@ function renderConfigSection(elementId, title, configKey, values, options = {}) 
     const fields = Object.entries(values || {})
         .filter(([key]) => !options.omit?.includes(key))
         .map(([key, value]) => renderConfigField([configKey, key], key, value, configKey)).join("");
-    $(elementId).innerHTML = `<section class="platform-config"><h4>${escapeHtml(title)}</h4><div class="platform-config-grid">${fields || '<span class="muted">Нет параметров</span>'}</div></section>`;
+    $(elementId).innerHTML = `<section class="platform-config">${options.noTitle ? "" : `<h4>${escapeHtml(title)}</h4>`}<div class="platform-config-grid">${fields || '<span class="muted">Нет параметров</span>'}</div></section>`;
 }
 function renderTtsSettings() {
     const tts = configData.tts;
@@ -484,7 +557,6 @@ function renderTtsSettings() {
         </div>`;
     }).join("") || '<p class="muted">Добавьте подключение платформы, чтобы настроить его озвучку.</p>';
     $("tts-settings").innerHTML = `<section class="platform-config">
-        <h4>Озвучка чата (TTS)</h4>
         <div class="platform-config-grid">${Object.entries(common).map(([key, value]) => renderConfigField(["tts", key], key, value, "tts")).join("")}</div>
         <div class="tts-platform-list"><strong>Подключения и голоса</strong>${platformRows}</div>
     </section>`;
@@ -495,7 +567,7 @@ function renderOverlaySettings() {
     $("overlay-message-settings").insertAdjacentHTML("beforeend", '<button type="button" class="secondary" data-copy-command-settings="overlay-to-tts">Скопировать фильтр команд в TTS</button>');
 }
 function renderSettings() {
-    renderConfigSection("app-settings", "Основные настройки, сеть и OBS", "app", configData.app, { omit: ["version"] });
+    renderConfigSection("app-settings", "Основные настройки, сеть и OBS", "app", configData.app, { omit: ["version"], noTitle: true });
     renderOverlayLinks();
     renderOverlaySettings();
     const platformConfigs = configData.platforms ||= {};
@@ -526,21 +598,22 @@ function renderSettings() {
     const sections = Object.entries(allPlatforms).map(([platform, values]) => {
         const platformType = platform.toLowerCase().split("__", 1)[0];
         const fields = Object.entries(values).map(([key, value]) => renderConfigField(["platforms", platform, key], key, value, platform)).join("");
-        const help = platformType === "youtube"
+        const help = `${platformType === "youtube"
             ? '<p class="muted config-help">Укажите имя канала или @handle: публичные эфиры и последние видео канала появятся в списке управления трансляциями. OAuth Client ID/Secret задаются здесь, затем запустите OAuth во вкладке «Авторизация».</p>'
-            : "";
+            : ""}`;
         const label = platformType === "custom"
             ? values.display_name || values.name || platformLabels.custom
             : platformType in platformLabels ? platformLabels[platformType] : platformType;
-        return `<section class="platform-config" data-platform-section="${escapeHtml(platform)}"><h4>${escapeHtml(label)}${platform.includes("__") ? ` — подключение ${escapeHtml(platform.split("__", 2)[1])}` : ""}</h4>${help}<div class="platform-config-grid">${fields}</div><button type="button" class="secondary" data-remove-platform="${escapeHtml(platform)}">Удалить подключение</button></section>`;
+        return `<section class="platform-config" data-platform-section="${escapeHtml(platform)}"><h4>${platformIcon(platformType, "platform-icon large", values.brand_color || values.color || null)}<span>${escapeHtml(label)}${platform.includes("__") ? ` — подключение ${escapeHtml(platform.split("__", 2)[1])}` : ""}</span></h4>${help}<div class="platform-config-grid">${fields}</div><button type="button" class="secondary" data-remove-platform="${escapeHtml(platform)}">Удалить подключение</button></section>`;
     }).join("");
     $("platform-settings").innerHTML = controls + sections;
     const bindCookieButtons = container => container.querySelectorAll("[data-toggle-cookie]").forEach(button => button.onclick = () => {
-        const field = button.parentElement.querySelector(".secret-field");
+        const field = button.closest(".cookie-field").querySelector(".secret-field");
         field.classList.toggle("revealed");
         button.textContent = field.classList.contains("revealed") ? "Скрыть" : "Показать";
     });
     bindCookieButtons($("platform-settings"));
+    bindSecretClearButtons($("platform-settings"));
     const bindRemoveButton = button => button.onclick = () => {
         const instanceId = button.dataset.removePlatform;
         if (!confirm(`Удалить подключение «${instanceId}»?`)) return;
@@ -615,7 +688,9 @@ function renderSettings() {
         section.dataset.platformSection = instanceId;
         section.innerHTML = `<h4>${escapeHtml(label)} — подключение ${suffix === 2 ? 1 : suffix - 1}</h4><div class="platform-config-grid">${fields}</div><button type="button" class="secondary" data-remove-platform="${escapeHtml(instanceId)}">Удалить подключение</button>`;
         $("platform-settings").append(section);
+        bindProxyFields(section);
         bindCookieButtons(section);
+        bindSecretClearButtons(section);
         bindRemoveButton(section.querySelector("[data-remove-platform]"));
     };
     document.querySelectorAll("[data-toggle-secret]").forEach(button => button.onclick = () => {
@@ -623,20 +698,52 @@ function renderSettings() {
         field.type = field.type === "password" ? "text" : "password";
         button.textContent = field.type === "password" ? "Показать" : "Скрыть";
     });
+    bindProxyFields(document);
+    bindSecretClearButtons(document);
     renderTtsSettings();
-    renderConfigSection("announcement-settings", "Вебхуки и анонсы", "announcements", configData.announcements);
-    renderConfigSection("favorites-settings", "Избранные категории", "favorites", configData.favorites);
+    renderConfigSection("announcement-settings", "Вебхуки и анонсы", "announcements", configData.announcements, { noTitle: true });
+    renderConfigSection("favorites-settings", "Избранные категории", "favorites", configData.favorites, { noTitle: true });
+}
+function bindProxyFields(container) {
+    container.querySelectorAll("[data-proxy-selector]").forEach(select => {
+        const custom = select.parentElement.querySelector("[data-proxy-custom]");
+        const update = () => {
+            custom.hidden = select.value !== "custom";
+            custom.required = select.value === "custom";
+        };
+        select.addEventListener("change", update);
+        update();
+    });
+}
+function bindSecretClearButtons(container) {
+    container.querySelectorAll("[data-clear-secret]").forEach(button => button.onclick = () => {
+        const field = button.closest(".cookie-field, .secret-input").querySelector("input, textarea");
+        if (!field) return;
+        field.value = "";
+        field.dataset.secretPreserve = "false";
+        field.dataset.secretClear = "true";
+        field.placeholder = "";
+        button.disabled = true;
+    });
 }
 async function savePlatformSettings(showMessage = true) {
-    if (!configLoaded) return alert("Настройки ещё не загружены.");
+    if (!configLoaded) return notify("Настройки ещё не загружены.");
     try {
         const config = JSON.parse(JSON.stringify(configData));
         for (const field of document.querySelectorAll("[data-config-path]")) {
             const path = JSON.parse(field.dataset.configPath);
             let value;
             if (field.type === "checkbox") value = field.checked;
+            else if (field.dataset.configType === "proxy-mode") {
+                if (field.value === "custom") {
+                    const custom = field.parentElement.querySelector("[data-proxy-custom]");
+                    value = custom.value.trim();
+                    if (!value) throw new Error("Введите адрес своего прокси или выберите другой режим.");
+                } else value = field.value === "direct" ? "disabled" : "";
+            }
             else if (field.dataset.configType === "json") value = JSON.parse(field.value);
             else if (field.dataset.configType === "number") value = Number(field.value);
+            else if (field.dataset.secretPreserve === "true" && !field.value && field.dataset.secretClear !== "true") value = "********";
             else value = field.value;
             let target = config;
             for (const part of path.slice(0, -1)) target = target[part] ||= {};
@@ -663,9 +770,9 @@ async function savePlatformSettings(showMessage = true) {
         $("config-editor").value = JSON.stringify(configData, null, 2);
         await refresh();
         await loadConfig();
-        if (showMessage) alert("Все настройки сохранены.");
+        if (showMessage) notify("Все настройки сохранены.");
         return true;
-    } catch (error) { alert(`Ошибка настроек: ${error.message}`); return false; }
+    } catch (error) { notify(`Ошибка настроек: ${error.message}`); return false; }
 }
 const platformDialog = $("platform-dialog");
 $("dialog-close").onclick = () => platformDialog.close();
@@ -687,7 +794,7 @@ async function openStreamManager(platform) {
     try {
         const { broadcasts } = await request(`/api/platforms/${encodeURIComponent(platform)}/broadcasts`);
         const boundId = platforms.find(item => item.name === platform)?.broadcast_id;
-        $("platform-dialog-body").innerHTML = `<div class="dialog-actions"><button data-create-stream="${escapeHtml(platform)}">Создать трансляцию</button></div>
+        $("platform-dialog-body").innerHTML = `<div class="dialog-actions"><button data-create-stream="${escapeHtml(platform)}">Создать трансляцию (WIP)</button></div> 
             <p class="muted">Выберите трансляцию, которая будет управляться StreamTail. Активная привязка отмечена.</p>
             <div class="broadcast-list">${(broadcasts || []).map(item => `<article class="broadcast-row">
                 <div><strong>${escapeHtml(item.title || "Без названия")}</strong><span>${escapeHtml(item.channel_title ? `${item.channel_title} · ` : "")}${escapeHtml(item.status || "Статус неизвестен")}${item.id === boundId ? " · привязана" : ""}${item.managed === false ? " · внешний эфир (только просмотр)" : ""}</span></div>
@@ -698,10 +805,10 @@ async function openStreamManager(platform) {
             button.disabled = true;
             try {
                 await request(`/api/platforms/${encodeURIComponent(platform)}/streams/${encodeURIComponent(button.dataset.selectBroadcast)}/select`, { method: "POST" });
-                alert("Трансляция привязана.");
+                notify("Трансляция привязана.");
                 platformDialog.close();
                 await refresh();
-            } catch (error) { alert(error.message); button.disabled = false; }
+            } catch (error) { notify(error.message); button.disabled = false; }
         });
         $("platform-dialog-body").querySelectorAll("[data-edit-broadcast]").forEach(button => button.onclick = () => {
             const broadcast = broadcasts.find(item => item.id === button.dataset.editBroadcast);
@@ -714,7 +821,7 @@ async function showStreamForm(platform, mode, broadcast = {}) {
     let liveStreams = [];
     if (mode === "create" && isYoutube) {
         try { liveStreams = (await request(`/api/platforms/${encodeURIComponent(platform)}/live-streams`)).streams || []; }
-        catch (error) { alert(`Не удалось загрузить ключи потоков: ${error.message}`); }
+        catch (error) { notify(`Не удалось загрузить ключи потоков: ${error.message}`); }
     }
     const title = mode === "create" ? "Создать трансляцию" : "Редактировать трансляцию";
     const categories = `<option value="20">Игры</option><option value="22">Люди и блоги</option><option value="24">Развлечения</option><option value="10">Музыка</option><option value="27">Образование</option><option value="28">Наука и технологии</option>`;
@@ -733,7 +840,7 @@ async function showStreamForm(platform, mode, broadcast = {}) {
     if (isYoutube && broadcast.privacy) form.elements.privacy.value = broadcast.privacy;
     if (mode === "create") {
         const current = platforms.find(item => item.name === platform);
-        if (current?.enabled === false) alert("Платформа выключена. Включите её перед созданием трансляции.");
+        if (current?.enabled === false) notify("Платформа выключена. Включите её перед созданием трансляции.");
     }
     $("back-streams").onclick = () => openStreamManager(platform);
     form.onsubmit = async event => {
@@ -760,29 +867,30 @@ async function showStreamForm(platform, mode, broadcast = {}) {
                 ? await uploadThumbnail(platform, image, mode === "create" ? result.broadcast_id : broadcast.id)
                 : null;
             const message = result.message || result.result || (mode === "create" ? `Трансляция создана (ID: ${result.broadcast_id}).` : "Изменения сохранены.");
-            alert([message, thumbnailResult?.result].filter(Boolean).join("\n"));
+            notify([message, thumbnailResult?.result].filter(Boolean).join("\n"));
             platformDialog.close();
             await refresh();
-        } catch (error) { alert(error.message); submit.disabled = false; }
+        } catch (error) { notify(error.message); submit.disabled = false; }
     };
 }
 async function loadAuth() {
-    const data = await request("/api/auth/status");
-    $("auth-list").innerHTML = Object.entries(data).map(([name, valid]) => `<div class="auth-row"><b>${escapeHtml(name)}</b><span class="${valid ? "status-live" : "status-offline"}">${valid ? "Авторизован" : "Нет токена"}</span><button data-auth="${name}">Авторизоваться</button></div>`).join("");
+    let data;
+    try { data = await request("/api/auth/status"); } catch (error) { $("auth-list").innerHTML = `<div class="empty">${escapeHtml(error.message)}</div>`; return; }
+    $("auth-list").innerHTML = Object.entries(data).map(([name, valid]) => `<div class="auth-row"><b>${escapeHtml(name)}</b><span class="${valid ? "status-live" : "status-offline"}">${valid ? "Авторизован" : "Нет токена"}</span><button data-auth="${escapeHtml(name)}">Авторизоваться</button></div>`).join("");
     document.querySelectorAll("[data-auth]").forEach(button => button.onclick = async () => {
         button.disabled = true;
         try {
             const result = await request("/api/auth", { method: "POST", body: JSON.stringify({ platform: button.dataset.auth }) });
-            if (!result.success) alert("Авторизация не удалась. Подробности записаны в лог.");
-            else if (result.api_check === "failed") alert(`OAuth прошёл, но YouTube Data API отказал: ${result.api_error}`);
-            else if (result.api_check === "ok") alert(`Авторизация и YouTube Data API работают. Найдено трансляций: ${result.broadcasts_count}.`);
-            else alert("Авторизация завершена.");
-        } catch (error) { alert(error.message); }
+            if (!result.success) notify("Авторизация не удалась. Подробности записаны в лог.");
+            else if (result.api_check === "failed") notify(`OAuth прошёл, но YouTube Data API отказал: ${result.api_error}`);
+            else if (result.api_check === "ok") notify(`Авторизация и YouTube Data API работают. Найдено трансляций: ${result.broadcasts_count}.`);
+            else notify("Авторизация завершена.");
+        } catch (error) { notify(error.message); }
         finally { button.disabled = false; loadAuth(); refresh(); }
     });
 }
 async function makeAnnouncement() {
-    try { const result = await request(`/api/announcements?title=${encodeURIComponent($("title").value)}&game=${encodeURIComponent($("game").value)}`); $("announcement-text").value = result.text; showTab("announcements"); } catch (error) { alert(error.message); }
+    try { const result = await request(`/api/announcements?title=${encodeURIComponent($("title").value)}&game=${encodeURIComponent($("game").value)}`); $("announcement-text").value = result.text; showTab("announcements"); } catch (error) { notify(error.message); }
 }
 $("apply").onclick = updateStream; $("refresh").onclick = refresh; $("force-refresh").onclick = refresh; $("save-settings").onclick = savePlatformSettings; $("save-json-settings").onclick = saveConfig; $("announcement-from-dashboard").onclick = makeAnnouncement;
 $("test-tts").onclick = async () => {
@@ -831,31 +939,31 @@ $("refresh-audio-devices").onclick = async () => {
 };
 $("chat-form").onsubmit = event => { event.preventDefault(); send($("chat-text").value, $("chat-platform").value); $("chat-text").value = ""; };
 $("global-chat").onclick = () => { send($("chat-text").value); $("chat-text").value = ""; };
-$("search-game").onclick = async () => { const result = await request(`/api/games/search?query=${encodeURIComponent($("game-search").value)}`); $("game-results").innerHTML = result.games.map(g => `<option>${escapeHtml(g)}</option>`).join(""); };
-$("save-game").onclick = async () => { if ($("game-results").value) await request("/api/games/favorites", { method: "POST", body: JSON.stringify({ game: $("game-results").value }) }); };
+$("search-game").onclick = async () => { try { const result = await request(`/api/games/search?query=${encodeURIComponent($("game-search").value)}`); $("game-results").innerHTML = result.games.map(g => `<option>${escapeHtml(g)}</option>`).join("") || '<option value="">Ничего не найдено</option>'; } catch (error) { notify(error.message); } };
+$("save-game").onclick = async () => { if (!$("game-results").value) return; try { await request("/api/games/favorites", { method: "POST", body: JSON.stringify({ game: $("game-results").value }) }); notify("Добавлено в избранное."); } catch (error) { notify(error.message); } };
 $("send-telegram").onclick = () => sendAnnouncement("/api/announcements/telegram"); $("send-discord").onclick = () => sendAnnouncement("/api/announcements/discord");
 async function loadLogs() { try { $("logs-output").textContent = (await request("/api/logs")).lines.join("\n"); } catch (error) { $("logs-output").textContent = error.message; } }
 $("load-logs").onclick = loadLogs;
 async function sendAnnouncement(path) { try { const result = await request(path, { method: "POST", body: JSON.stringify({ text: $("announcement-text").value }) }); $("announcement-status").textContent = result.message; } catch (error) { $("announcement-status").textContent = error.message; } }
-$("create-profile").onclick = async () => { try { await request("/api/profiles", { method: "POST", body: JSON.stringify({ name: $("new-profile").value }) }); await loadConfig(); } catch (error) { alert(error.message); } };
-$("clone-profile").onclick = async () => { try { await request("/api/profiles/clone", { method: "POST", body: JSON.stringify({ name: $("new-profile").value, source_name: $("profiles").value }) }); await loadConfig(); } catch (error) { alert(error.message); } };
-$("switch-profile").onclick = async () => { try { await request("/api/profiles/switch", { method: "POST", body: JSON.stringify({ name: $("profiles").value }) }); await refresh(); await loadConfig(); } catch (error) { alert(error.message); } };
+$("create-profile").onclick = async () => { try { await request("/api/profiles", { method: "POST", body: JSON.stringify({ name: $("new-profile").value }) }); await loadConfig(); } catch (error) { notify(error.message); } };
+$("clone-profile").onclick = async () => { try { await request("/api/profiles/clone", { method: "POST", body: JSON.stringify({ name: $("new-profile").value, source_name: $("profiles").value }) }); await loadConfig(); } catch (error) { notify(error.message); } };
+$("switch-profile").onclick = async () => { try { await request("/api/profiles/switch", { method: "POST", body: JSON.stringify({ name: $("profiles").value }) }); await refresh(); await loadConfig(); } catch (error) { notify(error.message); } };
 $("rename-profile").onclick = async () => {
     const newName = $("new-profile").value.trim();
-    if (!newName) return alert("Введите новое имя профиля.");
+    if (!newName) return notify("Введите новое имя профиля.");
     try {
         await request("/api/profiles", { method: "PATCH", body: JSON.stringify({ name: $("profiles").value, new_name: newName }) });
         await loadConfig();
-    } catch (error) { alert(error.message); }
+    } catch (error) { notify(error.message); }
 };
 $("delete-profile").onclick = async () => {
     const name = $("profiles").value;
     if (!name || !confirm(`Удалить профиль «${name}»?`)) return;
     try { await request(`/api/profiles/${encodeURIComponent(name)}`, { method: "DELETE" }); await loadConfig(); }
-    catch (error) { alert(error.message); }
+    catch (error) { notify(error.message); }
 };
-token.addEventListener("change", () => { localStorage.setItem("streamtail-token", token.value.trim()); if (socket) socket.close(); connectChat(); refresh(); });
-$("enable-access").onclick = async () => { const result = await accessRequest("/api/access/enable"); token.value = result.token; localStorage.setItem("streamtail-token", result.token); $("access-key").textContent = `Ваш ключ: ${result.token}`; await loadAccess(); if (socket) socket.close(); connectChat(); refresh(); };
-$("disable-access").onclick = async () => { await accessRequest("/api/access/disable"); token.value = ""; localStorage.removeItem("streamtail-token"); $("access-key").textContent = ""; await loadAccess(); if (socket) socket.close(); connectChat(); refresh(); };
-$("rotate-access").onclick = async () => { const result = await accessRequest("/api/access/rotate"); token.value = result.token; localStorage.setItem("streamtail-token", result.token); $("access-key").textContent = `Новый ключ: ${result.token}`; if (socket) socket.close(); connectChat(); refresh(); };
-loadAccess(); refresh(); connectChat(); setInterval(refresh, 15000);
+token.addEventListener("change", () => { localStorage.setItem("streamtail-token", token.value.trim()); reconnectChat(); refresh(); });
+$("enable-access").onclick = async () => { const result = await accessRequest("/api/access/enable"); token.value = result.token; localStorage.setItem("streamtail-token", result.token); $("access-key").textContent = `Ваш ключ: ${result.token}`; await loadAccess(); reconnectChat(); refresh(); };
+$("disable-access").onclick = async () => { await accessRequest("/api/access/disable"); token.value = ""; localStorage.removeItem("streamtail-token"); $("access-key").textContent = ""; await loadAccess(); reconnectChat(); refresh(); };
+$("rotate-access").onclick = async () => { const result = await accessRequest("/api/access/rotate"); token.value = result.token; localStorage.setItem("streamtail-token", result.token); $("access-key").textContent = `Новый ключ: ${result.token}`; reconnectChat(); refresh(); };
+loadAccess(); refresh(); connectChat(); setInterval(() => { if (!document.hidden) refresh(); }, 15000);

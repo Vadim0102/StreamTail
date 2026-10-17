@@ -208,7 +208,7 @@ class KickPlugin(BasePlugin):
         headers_to_try = [self.headers, self.public_headers]
         for hdrs in headers_to_try:
             try:
-                async with http_client.create_client(timeout=8.0) as client:
+                async with http_client.create_client(proxy_url=self.proxy_url, timeout=8.0) as client:
                     resp = await client.get("https://kick.com/api/v1/user", headers=hdrs)
                     if resp.status_code == 200:
                         data = resp.json()
@@ -233,7 +233,7 @@ class KickPlugin(BasePlugin):
         if token_val and not self.is_unofficial:
             try:
                 auth_str = token_val if token_val.lower().startswith("bearer ") else f"Bearer {token_val}"
-                async with http_client.create_client(timeout=8.0) as client:
+                async with http_client.create_client(proxy_url=self.proxy_url, timeout=8.0) as client:
                     resp = await client.get(
                         "https://api.kick.com/public/v1/users",
                         headers={"Authorization": auth_str, "Accept": "application/json"}
@@ -286,7 +286,7 @@ class KickPlugin(BasePlugin):
                 return self._app_token
 
             try:
-                async with http_client.create_client(timeout=10) as client:
+                async with http_client.create_client(proxy_url=self.proxy_url, timeout=10) as client:
                     resp = await client.post("https://id.kick.com/oauth/token", data={
                         "grant_type": "client_credentials",
                         "client_id": self.client_id,
@@ -349,7 +349,7 @@ class KickPlugin(BasePlugin):
 
         if effective_token:
             try:
-                async with http_client.create_client(timeout=10) as client:
+                async with http_client.create_client(proxy_url=self.proxy_url, timeout=10) as client:
                     resp = await client.get(
                         "https://api.kick.com/public/v1/channels",
                         params={"slug": slug},
@@ -378,7 +378,7 @@ class KickPlugin(BasePlugin):
 
         for url in endpoints:
             try:
-                async with http_client.create_client(timeout=10.0) as client:
+                async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
                     resp = await client.get(url, headers=self.headers)
                     any_response_received = True
                     if resp.status_code == 200:
@@ -405,7 +405,7 @@ class KickPlugin(BasePlugin):
 
         if not self.is_unofficial:
             try:
-                async with http_client.create_client(timeout=10) as client:
+                async with http_client.create_client(proxy_url=self.proxy_url, timeout=10) as client:
                     resp = await client.patch(
                         "https://api.kick.com/public/v1/channels",
                         headers={"Authorization": auth_str, "Content-Type": "application/json"},
@@ -418,7 +418,7 @@ class KickPlugin(BasePlugin):
                 return f"Kick API: ошибка запроса — {e!r}"
 
         try:
-            async with http_client.create_client(timeout=10) as client:
+            async with http_client.create_client(proxy_url=self.proxy_url, timeout=10) as client:
                 resp = await client.put(
                     f"{self._BASE_V2}/channels/{slug}",
                     headers=self.headers,
@@ -444,7 +444,7 @@ class KickPlugin(BasePlugin):
 
         if not self.is_unofficial:
             try:
-                async with http_client.create_client(timeout=10) as client:
+                async with http_client.create_client(proxy_url=self.proxy_url, timeout=10) as client:
                     resp = await client.patch(
                         "https://api.kick.com/public/v1/channels",
                         headers={"Authorization": auth_str, "Content-Type": "application/json"},
@@ -457,7 +457,7 @@ class KickPlugin(BasePlugin):
                 return f"Kick: ошибка — {e!r}"
 
         try:
-            async with http_client.create_client(timeout=10) as client:
+            async with http_client.create_client(proxy_url=self.proxy_url, timeout=10) as client:
                 resp = await client.put(
                     f"{self._BASE_V2}/channels/{slug}",
                     headers=self.headers,
@@ -475,7 +475,7 @@ class KickPlugin(BasePlugin):
 
         if effective_token:
             try:
-                async with http_client.create_client(timeout=10) as client:
+                async with http_client.create_client(proxy_url=self.proxy_url, timeout=10) as client:
                     resp = await client.get(
                         "https://api.kick.com/public/v2/categories",
                         params={"name": game},
@@ -489,7 +489,7 @@ class KickPlugin(BasePlugin):
                 logger.debug(f"Kick (Официальный поиск категорий): Ошибка: {e!r}")
 
         try:
-            async with http_client.create_client(timeout=10) as client:
+            async with http_client.create_client(proxy_url=self.proxy_url, timeout=10) as client:
                 resp = await client.get(
                     f"{self._BASE}/categories",
                     params={"name": game},

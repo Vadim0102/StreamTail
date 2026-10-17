@@ -57,15 +57,15 @@ class TwitchEventSubClient:
                     connect_kwargs["extra_headers"] = ws_headers
 
                 # Поддержка обхода блокировок/проксирования для сокета EventSub
-                proxy = http_client.get_proxy_settings()
+                proxy = http_client.get_proxy_settings(self.plugin.instance_id)
                 if proxy:
                     logger.debug(f"Twitch EventSub: туннелирование сокета через прокси-сервер {redact_proxy_url(proxy)}")
                     sock = await asyncio.get_running_loop().run_in_executor(
                         None, http_client.connect_via_proxy_sync, "eventsub.wss.twitch.tv", 443, proxy
                     )
-                    ws = await websockets.connect(
+                    ws = await http_client.ws_connect_owned_sock(
+                        sock,
                         url,
-                        sock=sock,
                         ssl=ssl_context,
                         server_hostname="eventsub.wss.twitch.tv",
                         **connect_kwargs
@@ -174,7 +174,7 @@ class TwitchEventSubClient:
             except Exception as e:
                 logger.error(f"Twitch EventSub: исключение при регистрации подписки {sub['type']}: {e!r}")
 
-        async with http_client.create_client(timeout=8.0) as client:
+        async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=8.0) as client:
             await asyncio.gather(*(_subscribe_one(client, sub) for sub in subscriptions))
 
     async def _parse_and_emit_event(self, event_type: str, event: dict):
@@ -184,7 +184,7 @@ class TwitchEventSubClient:
             return
 
         status = {
-            "platform": "Twitch",
+            "platform": self.plugin.instance_id,
             "is_live": False,
             "viewers": 0,
             "title": "",
@@ -193,9 +193,14 @@ class TwitchEventSubClient:
 
         # Быстрый опрос статуса через API Helix, чтобы получить точные метаданные без ожидания
         try:
-            status = await self.plugin.get_status()
+            fetched = await self.plugin.get_status()
+            if isinstance(fetched, dict):
+                status.update(fetched)
         except Exception:
             pass
+        # get_status() не возвращает ключ platform, а подписчик шины без него игнорирует событие;
+        # ключ должен совпадать с instance_id плагина (в нижнем регистре, как в PluginManager)
+        status["platform"] = self.plugin.instance_id
 
         if event_type == "stream.online":
             status["is_live"] = True

@@ -1,5 +1,7 @@
 import asyncio
+import copy
 import time
+from concurrent.futures import ThreadPoolExecutor
 import traceback
 import json
 from pathlib import Path
@@ -19,6 +21,8 @@ class ChatService:
         self.event_bus = event_bus
         self._seen_ids: OrderedDict[str, bool] = OrderedDict()
         self._max_cache_size = 1000
+        # Один поток для записи лога: порядок строк сохраняется, event loop не блокируется диском
+        self._raw_log_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chat-raw-log")
 
         self.event_bus.subscribe(EventType.CHAT_MESSAGE_RECEIVED, self._on_message_received)
 
@@ -30,6 +34,14 @@ class ChatService:
             run_id = time.strftime("%Y%m%d_%H%M%S")
             # This file contains the parsed/chat message view (ndjson per message)
             self._raw_chat_log_path = logs_dir / f"chat_parsed_{run_id}.ndjson"
+            # Ротация: старые chat_parsed_*.ndjson (старше 7 дней) раньше копились бесконечно
+            cutoff = time.time() - 7 * 24 * 3600
+            for old in logs_dir.glob("chat_parsed_*.ndjson"):
+                try:
+                    if old != self._raw_chat_log_path and old.stat().st_mtime < cutoff:
+                        old.unlink()
+                except OSError:
+                    pass
         except Exception as e:
             logger.error(f"ChatService: не удалось инициализировать путь для raw лога чата: {e!r}")
             self._raw_chat_log_path = None
@@ -87,7 +99,10 @@ class ChatService:
     async def _on_message_received(self, data: dict[str, Any]) -> None:
         # write raw data (best-effort), before any processing
         try:
-            self._write_raw_chat(data)
+            if getattr(self, "_raw_chat_log_path", None):
+                asyncio.get_running_loop().run_in_executor(
+                    self._raw_log_executor, self._write_raw_chat, copy.deepcopy(data)
+                )
         except Exception:
             pass
 

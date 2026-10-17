@@ -269,7 +269,11 @@ def edit_stream_dialog(parent_dialog, platform: str, app_core, broadcast_item: d
 
             tp = thumb_path_var.get().strip()
             if tp:
-                await plugin.upload_thumbnail(tp)
+                if _platform_type(platform) == "youtube":
+                    # обложка — именно редактируемой трансляции, а не «текущей»
+                    await plugin.upload_thumbnail(tp, broadcast_id=broadcast_item["id"])
+                else:
+                    await plugin.upload_thumbnail(tp)
 
             messagebox.showinfo("Успех", str(res), parent=edit_win)
             edit_win.destroy()

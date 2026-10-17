@@ -14,9 +14,11 @@ from app.utils import http_client, token_parser
 from app.utils.reconnect import ReconnectBackoff
 from app.utils.logger import logger
 from app.utils import raw_log
+from app.utils.emotes import build_emote_img, replace_emote_words
 
 
-KICK_EMOTE_REGEX = re.compile(r'\[emote:(\d+):([^\]]+)\]', re.IGNORECASE)
+# Имя смайла — только «словесные» символы и дефис: кавычки/скобки в имени позволяли внедрять атрибуты в <img>
+KICK_EMOTE_REGEX = re.compile(r'\[emote:(\d+):([\w\-]+)\]', re.IGNORECASE)
 PUSHER_APP_KEY = "32cbd69e4b950bf97679"
 
 
@@ -65,23 +67,12 @@ def _replace_kick_emotes(text: str, extra_emotes_map: dict = None) -> str:
         e_id = match.group(1)
         e_name = match.group(2)
         e_url = f"https://files.kick.com/emotes/{e_id}/fullsize"
-        return f'<img src="{e_url}" class="chat-emote" alt=":{e_name}:" title="{e_name}">'
+        return build_emote_img(e_url, e_name)
 
     text = KICK_EMOTE_REGEX.sub(replace_kick_match, text)
 
     if extra_emotes_map:
-        words = text.split(" ")
-        new_words = []
-        for word in words:
-            clean_w = word.strip()
-            if clean_w.startswith("<img") or clean_w.endswith(">"):
-                new_words.append(word)
-            elif clean_w in extra_emotes_map:
-                e_url = extra_emotes_map[clean_w]
-                new_words.append(f'<img src="{e_url}" class="chat-emote" alt=":{clean_w}:" title="{clean_w}">')
-            else:
-                new_words.append(word)
-        text = " ".join(new_words)
+        text = replace_emote_words(text, extra_emotes_map)
 
     return text
 
@@ -130,7 +121,7 @@ class KickChatClient:
 
         for endpoint in [f"https://kick.com/api/v2/channels/{channel_slug}", f"https://kick.com/api/v1/channels/{channel_slug}"]:
             try:
-                async with http_client.create_client(timeout=10.0) as client:
+                async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                     resp = await client.get(endpoint, headers=self.plugin.headers)
                     if resp.status_code == 200:
                         data = resp.json()
@@ -151,7 +142,7 @@ class KickChatClient:
                 logger.debug(f"Kick Chat: ошибка загрузки смайлов Kick ({endpoint}): {e!r}")
 
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                 resp = await client.get(f"https://7tv.io/v3/users/kick/{channel_slug}")
                 if resp.status_code == 200:
                     data = resp.json()
@@ -195,7 +186,7 @@ class KickChatClient:
         for hdrs in headers_list:
             for url in endpoints:
                 try:
-                    async with http_client.create_client(timeout=10.0) as client:
+                    async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                         resp = await client.get(url, headers=hdrs)
                         if resp.status_code == 200:
                             data = resp.json()
@@ -226,7 +217,7 @@ class KickChatClient:
         # 2. Фолбэк через /api/v1/user профиля
         for hdrs in headers_list:
             try:
-                async with http_client.create_client(timeout=10.0) as client:
+                async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                     resp = await client.get("https://kick.com/api/v1/user", headers=hdrs)
                     if resp.status_code == 200:
                         data = resp.json()
@@ -276,7 +267,7 @@ class KickChatClient:
                 if not url or (url.endswith("/history") and not channel_id):
                     continue
                 try:
-                    async with http_client.create_client(timeout=10.0) as client:
+                    async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                         resp = await client.get(url, headers=hdrs)
                         if resp.status_code == 200:
                             data = resp.json()
@@ -326,7 +317,7 @@ class KickChatClient:
             payload["reply_to_message_id"] = str(reply_parent_msg_id)
 
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                 resp = await client.post(
                     "https://api.kick.com/public/v1/chat",
                     headers={
@@ -420,7 +411,7 @@ class KickChatClient:
 
             for url in endpoints:
                 try:
-                    async with http_client.create_client(timeout=10.0) as client:
+                    async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                         resp = await client.post(url, headers=headers, json=payload)
                         if resp.status_code in (200, 201):
                             ok, reason = _kick_send_response_ok(resp)
@@ -442,7 +433,7 @@ class KickChatClient:
 
         # 2. Попытка через чистый Bearer токен
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                 headers = {
                     "Authorization": bearer_header,
                     "Content-Type": "application/json",
@@ -525,14 +516,14 @@ class KickChatClient:
                 else:
                     connect_kwargs["extra_headers"] = ws_headers
 
-                proxy = http_client.get_proxy_settings()
+                proxy = http_client.get_proxy_settings(self.plugin.instance_id)
                 if proxy:
                     sock = await asyncio.get_running_loop().run_in_executor(
                         None, http_client.connect_via_proxy_sync, "ws-us2.pusher.com", 443, proxy
                     )
-                    ws = await websockets.connect(
+                    ws = await http_client.ws_connect_owned_sock(
+                        sock,
                         url,
-                        sock=sock,
                         ssl=ssl_context,
                         server_hostname="ws-us2.pusher.com",
                         ping_interval=None,
@@ -603,6 +594,11 @@ class KickChatClient:
                 if self._ping_task:
                     self._ping_task.cancel()
                     self._ping_task = None
+                if self._ws is not None:
+                    try:
+                        await self._ws.close()
+                    except Exception:
+                        pass
                 self._ws = None
 
     def _handle_chat_message_event(self, raw_data, is_history: bool = False):

@@ -108,7 +108,12 @@ async def wait_for_oauth_code(port: int = 19234, timeout: int = 120) -> dict | N
 
                 writer.write(response)
                 await writer.drain()
-                event.set()
+                # Завершаем ожидание только когда реально пришёл код/токен/ошибка; случайный
+                # запрос (предзагрузка антивируса/браузера) не должен срывать авторизацию.
+                if code or access_token or error:
+                    event.set()
+                else:
+                    result.clear()
 
         except Exception as e:
             logger.debug(f"Ошибка обработки OAuth запроса: {e!r}")

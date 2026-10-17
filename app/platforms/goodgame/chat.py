@@ -8,6 +8,7 @@ from collections import OrderedDict
 import websockets
 from app.core.schemas import ChatMessage, ChatAuthor
 from app.utils import http_client
+from app.utils.emotes import build_emote_img
 from app.utils.reconnect import ReconnectBackoff
 from app.utils.logger import logger
 
@@ -28,7 +29,7 @@ def _replace_goodgame_smiles(text: str) -> str:
 
         ext = "gif" if ("gif" in smile_code.lower() or smile_code.endswith("-gif")) else "png"
         s_url = f"https://static.goodgame.ru/images/smiles/{smile_code}.{ext}"
-        return f'<img src="{s_url}" class="chat-emote" alt=":{smile_code}:" title="{smile_code}">'
+        return build_emote_img(s_url, smile_code)
 
     return GG_SMILE_REGEX.sub(replace_match, text)
 
@@ -79,7 +80,7 @@ class GoodGameChatClient:
         slug = self.plugin.channel_slug
         if slug:
             try:
-                async with http_client.create_client(timeout=10.0) as client:
+                async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                     url = f"https://goodgame.ru/api/4/users/{slug}/stream"
                     resp = await client.get(url)
                     if resp.status_code == 200:
@@ -95,7 +96,7 @@ class GoodGameChatClient:
 
         if self.plugin.token and not self._user_id:
             try:
-                async with http_client.create_client(timeout=10.0) as client:
+                async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                     resp = await client.get("https://goodgame.ru/api/4/user", headers=self.plugin.headers)
                     if resp.status_code == 200:
                         data = resp.json()
@@ -285,14 +286,14 @@ class GoodGameChatClient:
                 else:
                     connect_kwargs["extra_headers"] = ws_headers
 
-                proxy = http_client.get_proxy_settings()
+                proxy = http_client.get_proxy_settings(self.plugin.instance_id)
                 if proxy:
                     sock = await asyncio.get_running_loop().run_in_executor(
                         None, http_client.connect_via_proxy_sync, "chat-1.goodgame.ru", 443, proxy
                     )
-                    ws = await websockets.connect(
+                    ws = await http_client.ws_connect_owned_sock(
+                        sock,
                         url,
-                        sock=sock,
                         ssl=ssl_context,
                         server_hostname="chat-1.goodgame.ru",
                         **connect_kwargs
@@ -330,6 +331,11 @@ class GoodGameChatClient:
                 if self._ping_task:
                     self._ping_task.cancel()
                     self._ping_task = None
+                if self._ws is not None:
+                    try:
+                        await self._ws.close()
+                    except Exception:
+                        pass
                 self._ws = None
 
     def _handle_ws_message(self, data: dict):

@@ -9,6 +9,7 @@ import websockets
 
 from app.core.schemas import ChatMessage, ChatAuthor
 from app.utils import http_client
+from app.utils.emotes import build_emote_img
 from app.utils.reconnect import ReconnectBackoff
 from app.utils.log_redact import redact_proxy_url
 from app.utils.logger import logger
@@ -25,6 +26,7 @@ class LiveVKChatClient:
         self._processed_msg_ids = OrderedDict()
         self._max_processed_ids = 1000
         self._smiles_db = {}
+        self._last_unauthorized_warning = 0.0
 
     async def start(self):
         if self._chat_running:
@@ -68,7 +70,7 @@ class LiveVKChatClient:
             return
         url = f"https://api.live.vkvideo.ru/v8/channel/{owner}/smile_sets"
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                 headers = dict(self._build_auth_headers())
                 resp = await client.get(url, headers=headers)
                 if resp.status_code == 200:
@@ -94,7 +96,7 @@ class LiveVKChatClient:
     async def _preload_emote_images(self, urls: list[str]):
         """Фоновая асинхронная загрузка картинок смайлов."""
         try:
-            async with http_client.create_client(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                 for url in urls:
                     try:
                         await client.get(url)
@@ -125,7 +127,7 @@ class LiveVKChatClient:
         ]
 
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                 headers = dict(self._build_auth_headers())
                 headers["Content-Type"] = "application/x-www-form-urlencoded"
 
@@ -153,7 +155,7 @@ class LiveVKChatClient:
 
         url = f"https://api.live.vkvideo.ru/v1/blog/{owner}/public_video_stream/chat/{message_id}"
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                 resp = await client.delete(url, headers=self._build_auth_headers())
                 if resp.status_code == 200:
                     logger.debug(f"VK Live Chat: сообщение {message_id} удалено.")
@@ -173,7 +175,7 @@ class LiveVKChatClient:
         form = {"kind": kind, "message_id": str(message_id), "reactable": "true" if reactable else "false"}
         url = f"https://api.live.vkvideo.ru/v1/channel/{owner}/stream/slot/default/chat/pinned_message"
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                 headers = dict(self._build_auth_headers())
                 headers["Content-Type"] = "application/x-www-form-urlencoded"
                 resp = await client.post(url, headers=headers, data=form)
@@ -194,7 +196,7 @@ class LiveVKChatClient:
 
         url = f"https://api.live.vkvideo.ru/v1/channel/{owner}/stream/slot/default/chat/pinned_message"
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                 resp = await client.delete(url, headers=self._build_auth_headers())
                 if resp.status_code == 200:
                     logger.debug("VK Live Chat: закреплённое сообщение снято.")
@@ -220,7 +222,7 @@ class LiveVKChatClient:
         }
 
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                 headers = dict(self._build_auth_headers())
                 headers["Content-Type"] = "application/x-www-form-urlencoded"
                 resp = await client.put(url, headers=headers, data=form)
@@ -248,7 +250,7 @@ class LiveVKChatClient:
         }
 
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                 headers = dict(self._build_auth_headers())
                 headers["Content-Type"] = "application/x-www-form-urlencoded"
                 resp = await client.put(url, headers=headers, data=form)
@@ -273,7 +275,7 @@ class LiveVKChatClient:
         }
 
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                 resp = await client.delete(url, headers=self._build_auth_headers(), params=params)
                 if resp.status_code == 200:
                     logger.info(f"VK Live Chat: пользователь {user_id} разбанен.")
@@ -295,7 +297,7 @@ class LiveVKChatClient:
         history_items = []
 
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                 headers = dict(self._build_auth_headers())
 
                 endpoints = [
@@ -366,7 +368,7 @@ class LiveVKChatClient:
         ]
 
         try:
-            async with http_client.create_client(timeout=8.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=8.0) as client:
                 headers = dict(self._build_auth_headers())
                 for url in endpoints:
                     try:
@@ -516,13 +518,14 @@ class LiveVKChatClient:
     async def _fetch_channel_chat_info(self) -> tuple[list[str], str]:
         chat_channels = []
         ws_token = ""
+        unauthorized = False
 
         owner = await self._ensure_owner_id()
         if not owner:
             return [], ""
 
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                 headers = dict(self._build_auth_headers())
 
                 ws_token = await self._fetch_global_ws_token(client)
@@ -545,6 +548,7 @@ class LiveVKChatClient:
                             if channel not in chat_channels:
                                 chat_channels.append(channel)
                     else:
+                        unauthorized |= resp_cu.status_code == 401
                         logger.debug(
                             "VK Live Chat: chat/user/ вернул HTTP {}.",
                             resp_cu.status_code,
@@ -578,6 +582,7 @@ class LiveVKChatClient:
                                 if owner_id and channel not in chat_channels:
                                     chat_channels.append(channel)
                         else:
+                            unauthorized |= resp_f.status_code == 401
                             logger.debug(
                                 "VK Live Chat: {} вернул HTTP {}.",
                                 url_f.removeprefix("https://api.live.vkvideo.ru/v1"),
@@ -592,6 +597,16 @@ class LiveVKChatClient:
 
         except Exception as ex:
             logger.debug(f"VK Live Chat: исключение в _fetch_channel_chat_info: {ex!r}")
+
+        now = time.monotonic()
+        if unauthorized and not chat_channels and (
+            not self._last_unauthorized_warning or now - self._last_unauthorized_warning >= 300
+        ):
+            logger.warning(
+                "VK Live Chat: API отклонил запросы чата с HTTP 401 и канал чата не найден. "
+                "Проверьте актуальность VK-токена/cookies и доступность чата трансляции."
+            )
+            self._last_unauthorized_warning = now
 
         logger.debug(f"VK Live Chat: топики={chat_channels}, ws_token={'получен' if ws_token else 'не получен'}.")
         return chat_channels, ws_token
@@ -632,15 +647,15 @@ class LiveVKChatClient:
                 else:
                     connect_kwargs["extra_headers"] = ws_headers
 
-                proxy = http_client.get_proxy_settings()
+                proxy = http_client.get_proxy_settings(self.plugin.instance_id)
                 if proxy:
                     logger.debug(f"VK Live Chat: сокет туннелируется через прокси {redact_proxy_url(proxy)}")
                     sock = await asyncio.get_running_loop().run_in_executor(
                         None, http_client.connect_via_proxy_sync, "pubsub.live.vkvideo.ru", 443, proxy
                     )
-                    ws = await websockets.connect(
+                    ws = await http_client.ws_connect_owned_sock(
+                        sock,
                         url,
-                        sock=sock,
                         ssl=ssl_context,
                         server_hostname="pubsub.live.vkvideo.ru",
                         ping_interval=None,
@@ -743,6 +758,11 @@ class LiveVKChatClient:
                 await backoff.wait()
 
             finally:
+                if self._ws is not None:
+                    try:
+                        await self._ws.close()
+                    except Exception:
+                        pass
                 self._ws = None
 
         if self._ws:
@@ -846,7 +866,7 @@ class LiveVKChatClient:
 
                                 if s_url:
                                     s_name = s_name or "smile"
-                                    text_blocks.append(f'<img src="{s_url}" class="chat-emote" alt=":{s_name}:" title="{s_name}">')
+                                    text_blocks.append(build_emote_img(s_url, s_name))
                                 else:
                                     text_blocks.append(f":{s_name or 'smile'}:")
                                 continue

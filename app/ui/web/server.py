@@ -1,5 +1,6 @@
 import asyncio
 from pathlib import Path
+import time
 import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -7,7 +8,62 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from app.utils.logger import logger
 
+# Допустимые источники запросов (заголовок Origin) и значения Host.
+# Браузер ВСЕГДА присылает Origin при кросс-сайтовых POST и при WebSocket-рукопожатии, поэтому
+# проверка Origin закрывает CSRF и Cross-Site WebSocket Hijacking со сторонних страниц,
+# а проверка Host — DNS-rebinding. Клиенты без Origin (CLI, curl, OBS без Origin) не затрагиваются.
+WEB_PORT = 8000
+ALLOWED_ORIGINS = {
+    f"http://127.0.0.1:{WEB_PORT}",
+    f"http://localhost:{WEB_PORT}",
+    "https://pub.cmdev.pw",
+}
+ALLOWED_HOSTS = {
+    f"127.0.0.1:{WEB_PORT}", f"localhost:{WEB_PORT}", "127.0.0.1", "localhost",
+}
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+class LocalOriginGuard:
+    """Pure-ASGI middleware: отсекает запросы с чужим Origin/Host (HTTP и WebSocket)."""
+
+    def __init__(self, asgi_app):
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            return await self.app(scope, receive, send)
+
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        host = headers.get("host", "").lower()
+        origin = headers.get("origin")
+        method = scope.get("method", "GET").upper() if scope["type"] == "http" else "WS"
+
+        bad_host = bool(host) and host not in ALLOWED_HOSTS
+        # GET/HEAD/OPTIONS со сторонним Origin пропускаем: ответ всё равно не прочитать без CORS,
+        # а state-changing методы и WebSocket режем.
+        bad_origin = origin is not None and origin.lower() not in ALLOWED_ORIGINS and method not in _SAFE_METHODS
+
+        if bad_host or bad_origin:
+            logger.warning(
+                f"Web Server: запрос отклонён (host={host!r}, origin={origin!r}, method={method})."
+            )
+            if scope["type"] == "websocket":
+                await receive()  # websocket.connect
+                await send({"type": "websocket.close", "code": 1008})
+            else:
+                body = b'{"detail":"Forbidden origin"}'
+                await send({
+                    "type": "http.response.start", "status": 403,
+                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())],
+                })
+                await send({"type": "http.response.body", "body": body})
+            return
+        await self.app(scope, receive, send)
+
+
 app = FastAPI(title="StreamTail API")
+app.add_middleware(LocalOriginGuard)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://pub.cmdev.pw"],
@@ -66,16 +122,31 @@ app.include_router(overlay_router)
 def start_web_server(app_core):
     global core_app_ref, server_instance, server_task
     core_app_ref = app_core
-    config = uvicorn.Config(app, host="127.0.0.1", port=8000, loop="asyncio", log_level="warning")
+    config = uvicorn.Config(app, host="127.0.0.1", port=WEB_PORT, loop="asyncio", log_level="warning")
     server_instance = uvicorn.Server(config)
     server_task = asyncio.create_task(server_instance.serve())
-    logger.info("🌐 FastAPI Web-сервер запущен на http://127.0.0.1:8000")
+
+
+async def wait_for_web_server_start(timeout: float = 30.0) -> None:
+    if not server_instance or not server_task:
+        raise RuntimeError("Веб-сервер не создал задачу запуска.")
+
+    deadline = time.monotonic() + timeout
+    while not server_instance.started:
+        if server_task.done():
+            await server_task
+            raise RuntimeError("Веб-сервер завершился до завершения запуска.")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Веб-сервер не запустился за отведенное время.")
+        await asyncio.sleep(0.05)
+
+    logger.info("FastAPI Web-сервер запущен на http://127.0.0.1:8000")
 
 
 async def stop_web_server():
     global server_instance, server_task
     if server_instance:
-        logger.info("🌐 Останавливаем FastAPI Web-сервер...")
+        logger.info("Останавливаем FastAPI Web-сервер...")
         server_instance.should_exit = True
 
         # Раньше здесь дополнительно вызывался `await server_instance.shutdown()`

@@ -305,6 +305,9 @@ class ChatView(ttk.Frame):
 
         if getattr(self, "chat_pin_var", None) and self.chat_pin_var.get():
             self._pin_next_sent_message = True
+            # флаг «живёт» 30 с: платформы без события message_id_updated (Kick, VK Live)
+            # раньше оставляли его взведённым и закрепляли следующее случайное сообщение
+            self._pin_deadline = time.monotonic() + 30
             self.chat_pin_var.set(False)
 
         async def do_send():
@@ -372,13 +375,30 @@ class ChatView(ttk.Frame):
         if len(self.visible_messages) > self.max_display_messages:
             old_msg = self.visible_messages.pop(0)
             self.chat_text.config(state=tk.NORMAL)
-            self.chat_text.delete("1.0", "2.0")
             old_tag = old_msg.get("tag")
+            old_ranges = ()
+            if old_tag:
+                try:
+                    old_ranges = self.chat_text.tag_ranges(old_tag)
+                except Exception:
+                    old_ranges = ()
+            if old_ranges:
+                # сообщение может занимать несколько строк — режем по диапазону тега, а не "1.0"-"2.0"
+                self.chat_text.delete(old_ranges[0], old_ranges[1])
+            else:
+                self.chat_text.delete("1.0", "2.0")
             if old_tag:
                 try:
                     self.chat_text.tag_delete(old_tag)
                 except Exception:
                     pass
+            # теги ссылок удалённых сообщений (и их tag_bind) иначе копятся до полной перерисовки
+            for _t in list(self.chat_text.tag_names()):
+                if _t.startswith("url_") and not self.chat_text.tag_ranges(_t):
+                    try:
+                        self.chat_text.tag_delete(_t)
+                    except Exception:
+                        pass
             self.chat_text.config(state=tk.DISABLED)
 
         if is_out_of_order:
@@ -438,6 +458,14 @@ class ChatView(ttk.Frame):
         if url in _emote_cache and _emote_cache[url] is not None:
             return
 
+        # Текст чата приходит от зрителей: качаем только с белого списка CDN смайлов,
+        # иначе <img src="http://evil/..."> раскрывает IP стримера или бьёт по локальной сети.
+        from app.utils.emotes import is_allowed_emote_url
+        if not is_allowed_emote_url(url):
+            _emote_cache[url] = None
+            logger.debug("ChatView: URL смайла не из белого списка, загрузка пропущена.")
+            return
+
         disk_path = _get_emote_disk_path(url)
         if disk_path.exists():
             try:
@@ -461,16 +489,19 @@ class ChatView(ttk.Frame):
                         fallback_url = url[:-4] + ".gif"
                         resp = await client.get(fallback_url)
 
-                    if resp.status_code == 200:
+                    max_bytes = 2 * 1024 * 1024
+                    final_ok = is_allowed_emote_url(str(resp.url))  # редирект не должен уводить с белого списка
+                    if resp.status_code == 200 and final_ok and len(resp.content) <= max_bytes:
                         img_bytes = resp.content
-                        try:
-                            disk_path.write_bytes(img_bytes)
-                        except Exception:
-                            pass
 
                         loop = asyncio.get_running_loop()
                         pil_img = await loop.run_in_executor(None, self._process_emote_pil, img_bytes)
                         if pil_img:
+                            # на диск — только после успешной проверки, что это картинка
+                            try:
+                                disk_path.write_bytes(img_bytes)
+                            except Exception:
+                                pass
                             root_win = self.winfo_toplevel()
                             root_win.after(0, self._store_and_redraw_emote, url, pil_img)
             except Exception as e:
@@ -480,6 +511,7 @@ class ChatView(ttk.Frame):
 
     def _process_emote_pil(self, img_bytes: bytes) -> Image.Image | None:
         try:
+            Image.MAX_IMAGE_PIXELS = 4_000_000  # защита от decompression bomb
             img = Image.open(io.BytesIO(img_bytes))
             img.load()
             img = img.resize((22, 22), Image.Resampling.LANCZOS)
@@ -648,9 +680,12 @@ class ChatView(ttk.Frame):
 
         if getattr(self, "_pin_next_sent_message", False):
             self._pin_next_sent_message = False
-            asyncio.create_task(self.app_core.chat_service.pin_message(platform, new_id))
-            self._append_chat_message_gui("sys", "Система", "Сообщение успешно отправлено и закреплено!", "", "",
-                                          int(time.time() * 1000))
+            if time.monotonic() <= getattr(self, "_pin_deadline", 0):
+                async def _pin_sent():
+                    ok = await self.app_core.chat_service.pin_message(platform, new_id)
+                    text = "Сообщение отправлено и закреплено!" if ok else "Сообщение отправлено, но закрепить не удалось."
+                    self._append_chat_message_gui("sys", "Система", text, "", "", int(time.time() * 1000))
+                asyncio.create_task(_pin_sent())
 
     def _update_message_id_gui(self, platform, old_id, new_id):
         target_msg = None
@@ -699,15 +734,17 @@ class ChatView(ttk.Frame):
         for msg in self.visible_messages:
             if msg["platform"] == platform and msg["author"].lower() == username.lower():
                 msg["text"] = "<сообщение удалено модератором>"
-                break
 
         self.chat_text.config(state=tk.NORMAL)
         ts = datetime.now().strftime("%H:%M:%S")
 
         target_prefix = f"meta|{platform}|"
-        for tag in self.chat_text.tag_names():
+        # Все сообщения забаненного, а не только первое (раньше стоял break)
+        for tag in list(self.chat_text.tag_names()):
             if tag.startswith(target_prefix):
                 parts = tag.split("|")
+                if len(parts) < 4:
+                    continue
                 author = parts[3].replace("%7C", "|")
 
                 if author.lower() == username.lower():
@@ -718,7 +755,6 @@ class ChatView(ttk.Frame):
                         self.chat_text.insert(start,
                                               f"[{ts}] [{platform.upper()}] {author}: <сообщение удалено модератором>\n",
                                               "system")
-                break
         self.chat_text.see(tk.END)
         self.chat_text.config(state=tk.DISABLED)
 
@@ -894,7 +930,7 @@ class ChatView(ttk.Frame):
     async def _moderate_pin(self, platform, msg_id):
         res = await self.app_core.chat_service.pin_message(platform, msg_id)
         if res:
-            self._append_chat_message_gui("sys", "Система", "Сообщение успешно закреплено на Twitch.", "", "",
+            self._append_chat_message_gui("sys", "Система", f"Сообщение успешно закреплено ({platform}).", "", "",
                                           int(time.time() * 1000))
         else:
             self._append_chat_message_gui("sys", "Система", "Не удалось закрепить сообщение.", "", "",

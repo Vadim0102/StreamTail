@@ -18,7 +18,8 @@ function renderChatText(value) {
         "static-cdn.jtvnw.net", "cdn.7tv.app", "cdn.betterttv.net",
         "cdn.frankerfacez.com", "static.frankerfacez.com", "static.goodgame.ru",
         "live.vkvideo.ru", "vkuserlive.ru", "userapi.com", "vk.com",
-        "ytimg.com", "googleusercontent.com", "ggpht.com"
+        "ytimg.com", "googleusercontent.com", "ggpht.com",
+        "files.kick.com", "kick.com"
     ];
     const isAllowedEmoteUrl = rawUrl => {
         try {
@@ -82,6 +83,11 @@ async function refresh() {
         $("status-bar").textContent = "Ожидание StreamTail…";
     }
 }
+function markDeleted(message) {
+    message.style.opacity = "0.45";
+    message.style.textDecoration = "line-through";
+    message.querySelectorAll(".moderation button").forEach(button => { button.disabled = true; });
+}
 function connect() {
     const socketUrl = new URL(wsOverride || "/api/chat/ws", location.href);
     if (socketUrl.protocol === "http:") socketUrl.protocol = "ws:";
@@ -113,6 +119,19 @@ function connect() {
             }
             return;
         }
+        if (data.action === "delete") {
+            const message = $(messageElementId(String(data.platform || "").toLowerCase(), data.msg_id));
+            if (message) markDeleted(message);
+            return;
+        }
+        if (data.action === "ban_user") {
+            const banPlatform = String(data.platform || "").toLowerCase();
+            const banUser = String(data.username || "").toLowerCase();
+            document.querySelectorAll("#messages .message").forEach(message => {
+                if (message.dataset.platform === banPlatform && message.dataset.author === banUser) markDeleted(message);
+            });
+            return;
+        }
         if (!data.id || data.is_history || data.action) return;
         const platformId = String(data.platform || "").toLowerCase();
         const elementId = messageElementId(platformId, data.id);
@@ -123,6 +142,7 @@ function connect() {
         const platformInfo = platforms.find(item => item.name.toLowerCase() === platformId);
         const style = platformStyle[platformType] || [platformInfo?.color || "#89b4fa"];
         const line = document.createElement("div"); line.id = elementId; line.className = "message"; line.style.setProperty("--brand", style[0]);
+        line.dataset.platform = platformId; line.dataset.author = String(data.author?.name || "").toLowerCase();
         line.innerHTML = `<span class="message-platform" title="${escapeHtml(platformInfo?.label || platformType)}">${platformIcon(platformType, style[0])}${target ? `<span>${escapeHtml(target)}</span>` : ""}</span><span class="message-copy"><b style="color:${style[0]}">${escapeHtml(data.author?.name || "Аноним")}</b>: ${renderChatText(data.text || "")}</span><span class="moderation"><button data-a="delete" data-p="${platform}" data-i="${id}">×</button><button data-a="timeout" data-p="${platform}" data-i="${userId}">T</button><button data-a="ban" data-p="${platform}" data-i="${userId}">B</button></span>`;
         $("messages").appendChild(line); $("messages").scrollTop = $("messages").scrollHeight;
         line.querySelectorAll("[data-a]").forEach(button => button.onclick = () => socket.send(JSON.stringify({ action: button.dataset.a, platform: button.dataset.p, ...(button.dataset.a === "delete" ? { msg_id: button.dataset.i } : { user_id: button.dataset.i, duration: 600 }) })));

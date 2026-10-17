@@ -9,6 +9,18 @@ _SENSITIVE_QUERY_KEY = re.compile(
     r'connectionid|client_secret)=([^&\s\'"]+)'
 )
 
+# JSON-пары "access_token": "xxx" внутри строк (сырые WS/HTTP-ответы)
+_SENSITIVE_JSON_PAIR = re.compile(
+    r'(?i)(["\'](?:access_token|refresh_token|id_token|token|api_?key|secret|client_secret|'
+    r'password|passwd|authorization|cookie|session_token|oauth_token)["\']\s*:\s*)(["\'])(.*?)\2'
+)
+
+# IRC: PASS oauth:xxxx и просто oauth:xxxx
+_IRC_OAUTH = re.compile(r'(?i)\b(oauth:)[a-z0-9]{10,}')
+
+# Bearer-токены в заголовках
+_BEARER = re.compile(r'(?i)\b(bearer\s+)[A-Za-z0-9._\-~+/]+=*')
+
 # user:pass@ в начале URL (например socks5://user:pass@127.0.0.1:2080)
 _URL_CREDENTIALS = re.compile(r'://([^/@\s]+):([^/@\s]+)@')
 
@@ -31,6 +43,9 @@ def redact(text) -> str:
     s = str(text)
     s = _SENSITIVE_QUERY_KEY.sub(lambda m: f"{m.group(1)}=***", s)
     s = _URL_CREDENTIALS.sub(r'://***:***@', s)
+    s = _SENSITIVE_JSON_PAIR.sub(lambda m: f"{m.group(1)}{m.group(2)}***{m.group(2)}", s)
+    s = _IRC_OAUTH.sub(r'\1***', s)
+    s = _BEARER.sub(r'\1***', s)
     return s
 
 

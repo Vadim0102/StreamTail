@@ -33,7 +33,6 @@ def load_config() -> dict:
             "blacklisted_users": "Nightbot, StreamElements, Moobot, WizeBot, Fossabot",
             "ignored_users": [],  # Автосохраняемый второй список игнорирования ПКМ
             "regex_filter": "",
-            "command_prefixes": "!./?$#",
             "platforms": {},
             "platform_providers": {},
             "platform_voices": {},

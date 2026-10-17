@@ -2,6 +2,7 @@ import asyncio
 import re
 import time
 from typing import Any
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from app.core.event_bus import EventBus, EventType
 from app.core.plugin_manager import PluginManager
@@ -22,6 +23,8 @@ from app.utils.logger import logger
 class StreamTailApp:
     def __init__(self) -> None:
         self._is_shutdown = False
+        # Сильные ссылки на фоновые задачи: event loop хранит их слабо, и GC мог убить задачу на await
+        self._background_tasks: set[asyncio.Task] = set()
         self.start_time_ms = int(time.time() * 1000)
 
         self.config = load_config()
@@ -40,6 +43,12 @@ class StreamTailApp:
 
         self.scheduler = Scheduler(self.event_bus, self.plugin_manager)
 
+    def _spawn(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
     def _register_services(self) -> None:
         container.register("event_bus", self.event_bus)
         container.register("stream", self.stream_service)
@@ -50,21 +59,68 @@ class StreamTailApp:
 
     async def start_background(self, start_web: bool = True) -> None:
         logger.info("Инициализация сервисов и загрузка плагинов...")
-        self.plugin_manager.load_plugins()
 
         if start_web:
+            from app.ui.web import server as web_server
             start_web_server(self)
+            await web_server.wait_for_web_server_start()
+            self._log_dashboard_links()
+
+        self.plugin_manager.load_plugins()
         self.tts_service.start()
 
         self._setup_event_subscriptions()
 
         for plugin in self.plugin_manager.all().values():
             if plugin.enabled and hasattr(plugin, "start_chat_listener"):
-                asyncio.create_task(plugin.start_chat_listener())
+                self._spawn(plugin.start_chat_listener())
 
         self.event_bus.emit(EventType.PLUGINS_LOADED, {"plugins": list(self.plugin_manager.all().keys())})
         self.scheduler.start(interval=self.config.get("app", {}).get("check_interval", 15))
         logger.info("Фоновая инициализация завершена.")
+
+    def _log_dashboard_links(self) -> None:
+        app_config = self.config.get("app", {}) or {}
+        remote_url = str(
+            app_config.get("remote_overlay_url") or "https://pub.cmdev.pw/StreamTail/overlay.html"
+        ).strip()
+        if not remote_url.startswith(("http://", "https://")):
+            remote_url = f"https://{remote_url}"
+
+        try:
+            remote = urlsplit(remote_url)
+            if remote.scheme not in {"http", "https"} or not remote.netloc:
+                raise ValueError("ожидался полный http(s) URL")
+            dashboard_path = remote.path.rsplit("/", 1)[0] + "/dashboard.html"
+            # Не переносим учетные данные URL и токен доступа в логи.
+            public_host = remote.netloc.rsplit("@", 1)[-1]
+            dashboard_url = urlunsplit((
+                remote.scheme,
+                public_host,
+                dashboard_path,
+                urlencode({"ws": "ws://127.0.0.1:8000/api/chat/ws"}),
+                "",
+            ))
+        except ValueError as exc:
+            logger.warning(f"Не удалось сформировать ссылку на публичный дашборд: {exc}")
+            dashboard_url = "https://pub.cmdev.pw/StreamTail/dashboard.html"
+
+        access_note = (
+            "|  Защищенная ссылка с токеном доступна в GUI: Настройки -> Чат.\n"
+            if str(app_config.get("overlay_token") or "").strip()
+            else ""
+        )
+        logger.info(
+            "\n"
+            "+----------------------------------------------------------------------+\n"
+            "|                    S T R E A M T A I L                               |\n"
+            "|                    D A S H B O A R D                                 |\n"
+            "+----------------------------------------------------------------------+\n"
+            "|  ЛОКАЛЬНАЯ ПАНЕЛЬ:  http://127.0.0.1:8000/                           |\n"
+            f"|  ПУБЛИЧНЫЙ ДАШБОРД: {dashboard_url}\n"
+            f"{access_note}"
+            "+----------------------------------------------------------------------+"
+        )
 
     def _setup_event_subscriptions(self) -> None:
         self.event_bus.subscribe(EventType.STREAM_STATUS_CHECKED, self._cache_platform_status)
@@ -82,7 +138,7 @@ class StreamTailApp:
         )
         self.event_bus.subscribe(
             EventType.CHAT_MESSAGE_ID_UPDATED,
-            lambda d: asyncio.create_task(
+            lambda d: self._spawn(
                 broadcast_chat_message_to_web({
                     "action": "update_id",
                     "platform": d["platform"],
@@ -93,7 +149,7 @@ class StreamTailApp:
         )
         self.event_bus.subscribe(
             EventType.CHAT_MESSAGE_DELETED,
-            lambda d: asyncio.create_task(
+            lambda d: self._spawn(
                 broadcast_chat_message_to_web({
                     "action": "delete",
                     "platform": d["platform"],
@@ -103,7 +159,7 @@ class StreamTailApp:
         )
         self.event_bus.subscribe(
             EventType.CHAT_USER_BANNED,
-            lambda d: asyncio.create_task(
+            lambda d: self._spawn(
                 broadcast_chat_message_to_web({
                     "action": "ban_user",
                     "platform": d["platform"],
@@ -154,7 +210,7 @@ class StreamTailApp:
             payload["platform_name"] = configured_name
         elif plugin and getattr(plugin, "display_name", None):
             payload["platform_name"] = plugin.display_name
-        asyncio.create_task(broadcast_chat_message_to_web(payload))
+        self._spawn(broadcast_chat_message_to_web(payload))
 
     def update_app_config(self, new_config: dict[str, Any]) -> None:
         if new_config is not self.config:
@@ -172,7 +228,7 @@ class StreamTailApp:
             plugin.disable()
             self.platform_status.pop(name, None)
             if hasattr(plugin, "stop_chat_listener"):
-                asyncio.create_task(plugin.stop_chat_listener())
+                self._spawn(plugin.stop_chat_listener())
 
         for name, plugin in self.plugin_manager.all().items():
             plugin_cfg = platform_config.get(name, {})
@@ -183,11 +239,11 @@ class StreamTailApp:
             if should_be_enabled:
                 plugin.enable()
                 if (name not in existing_plugins or not was_enabled) and hasattr(plugin, "start_chat_listener"):
-                    asyncio.create_task(plugin.start_chat_listener())
+                    self._spawn(plugin.start_chat_listener())
             else:
                 plugin.disable()
                 if was_enabled and hasattr(plugin, "stop_chat_listener"):
-                    asyncio.create_task(plugin.stop_chat_listener())
+                    self._spawn(plugin.stop_chat_listener())
 
     async def restart_platform_chat(self, platform_name: str) -> None:
         plugin = self.plugin_manager.get(platform_name)
