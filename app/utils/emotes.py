@@ -32,6 +32,7 @@ ALLOWED_EMOTE_DOMAINS = (
     "ggpht.com",
     "files.kick.com",
     "kick.com",
+    "media.tenor.com",
 )
 
 

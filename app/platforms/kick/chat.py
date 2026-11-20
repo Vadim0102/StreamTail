@@ -122,7 +122,7 @@ class KickChatClient:
         for endpoint in [f"https://kick.com/api/v2/channels/{channel_slug}", f"https://kick.com/api/v1/channels/{channel_slug}"]:
             try:
                 async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
-                    resp = await client.get(endpoint, headers=self.plugin.headers)
+                    resp = await client.get(endpoint, headers=self.plugin.chat_headers)
                     if resp.status_code == 200:
                         data = resp.json()
                         emotes = data.get("emotes", [])
@@ -175,7 +175,7 @@ class KickChatClient:
             return self._chatroom_id, self._channel_id
 
         # 1. Запросы с куками пользователя (обходит Cloudflare 403)
-        headers_list = [self.plugin.headers, self.plugin.public_headers]
+        headers_list = [self.plugin.chat_headers, self.plugin.public_headers]
 
         endpoints = [
             f"https://kick.com/api/v2/channels/{slug}",
@@ -260,7 +260,7 @@ class KickChatClient:
             f"https://kick.com/api/v2/channels/{channel_slug}/messages",
             f"https://kick.com/api/v2/chatrooms/{self._chatroom_id}/messages"
         ]
-        headers_list = [self.plugin.headers, self.plugin.public_headers]
+        headers_list = [self.plugin.chat_headers, self.plugin.public_headers]
 
         for hdrs in headers_list:
             for url in endpoints:
@@ -302,9 +302,9 @@ class KickChatClient:
         не требует resolve chatroom_id/channel_id, работает с OAuth Bearer-токеном
         (нужен scope chat:write) и broadcaster_id, сохранённым при авторизации."""
         broadcaster_id = self.plugin.broadcaster_id
-        raw_token = self.plugin.token
+        raw_token = self.plugin.chat_token
 
-        if not broadcaster_id or not raw_token or self.plugin.is_unofficial:
+        if not broadcaster_id or not raw_token or self.plugin.chat_is_unofficial:
             return False
 
         bearer_header = raw_token if raw_token.lower().startswith("bearer ") else f"Bearer {raw_token}"
@@ -352,8 +352,8 @@ class KickChatClient:
         # веб-фолбэки и отправка полностью проваливалась).
         await self.plugin._ensure_user_token_valid()
 
-        raw_token = self.plugin.token
-        cookie_token = self.plugin.cookie_token
+        raw_token = self.plugin.chat_token
+        cookie_token = self.plugin.chat_cookie_token
 
         if not raw_token and not cookie_token:
             logger.warning("Kick Chat: Нет токена или кук для отправки сообщения.")

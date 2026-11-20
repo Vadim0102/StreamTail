@@ -4,6 +4,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 import traceback
 import json
+import re
 from pathlib import Path
 from collections import OrderedDict
 from typing import Any
@@ -11,14 +12,22 @@ from typing import Any
 from app.core.event_bus import EventBus, EventType
 from app.core.plugin_manager import PluginManager
 from app.core.schemas import ChatAuthor, ChatMessage
+from app.services.tenor_service import TenorService
 from app.utils.logger import logger
 from app.utils.paths import get_app_data_dir
 
 
+CHAT_FEATURE_COMMANDS = {
+    "foxviewer_gifs": re.compile(r"/tenor\s+\d+", re.IGNORECASE),
+}
+
+
 class ChatService:
-    def __init__(self, plugin_manager: PluginManager, event_bus: EventBus) -> None:
+    def __init__(self, plugin_manager: PluginManager, event_bus: EventBus, config: dict[str, Any]) -> None:
         self.plugin_manager = plugin_manager
         self.event_bus = event_bus
+        self.config = config
+        self.tenor_service = TenorService()
         self._seen_ids: OrderedDict[str, bool] = OrderedDict()
         self._max_cache_size = 1000
         # Один поток для записи лога: порядок строк сохраняется, event loop не блокируется диском
@@ -45,6 +54,15 @@ class ChatService:
         except Exception as e:
             logger.error(f"ChatService: не удалось инициализировать путь для raw лога чата: {e!r}")
             self._raw_chat_log_path = None
+
+    async def resolve_tenor_message(self, text: str) -> dict[str, Any] | None:
+        features = self.config.get("chat_features", {}) or {}
+        if not features.get("foxviewer_gifs", True):
+            return None
+        gif_id = self.tenor_service.command_id(text)
+        if not gif_id:
+            return None
+        return await self.tenor_service.resolve(gif_id)
 
     def _sanitize_for_log(self, obj):
         """Recursively sanitize a data structure by redacting sensitive keys.
@@ -115,6 +133,15 @@ class ChatService:
         if text.startswith("!"):
             asyncio.create_task(self._handle_chat_command(data))
 
+    def _is_chat_feature_disabled(self, text: str) -> bool:
+        features = self.config.get("chat_features", {}) or {}
+        normalized_text = text.strip()
+        for feature, command_pattern in CHAT_FEATURE_COMMANDS.items():
+            if command_pattern.fullmatch(normalized_text) and not features.get(feature, True):
+                logger.info(f"ChatService: команда функции '{feature}' отключена в настройках.")
+                return True
+        return False
+
     async def _handle_chat_command(self, data: dict[str, Any]) -> None:
         text = data.get("text", "")
         platform = data.get("platform")
@@ -128,6 +155,9 @@ class ChatService:
         #     await self.send_message(platform, reply)
 
     async def send_message(self, platform: str, text: str, reply_parent_id: str | None = None) -> bool:
+        if self._is_chat_feature_disabled(text):
+            return False
+
         plugin = self.plugin_manager.get(platform)
         if not plugin or not plugin.enabled:
             logger.warning(f"ChatService: Платформа '{platform}' не найдена или отключена.")
@@ -149,6 +179,9 @@ class ChatService:
 
     async def send_global_message(self, text: str) -> None:
         """Массовая отправка сообщения во все подключенные активные чаты."""
+        if self._is_chat_feature_disabled(text):
+            return
+
         logger.debug(f"ChatService: Массовая рассылка во все активные чаты: '{text}'")
         tasks = []
 

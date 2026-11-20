@@ -435,6 +435,7 @@ class TwitchIRCClient:
 
     async def _fetch_and_load_chat_history(self, channel_login: str):
         try:
+            request_started_ms = int(time.time() * 1000)
             url = f"https://recent-messages.robotty.de/api/v2/recent-messages/{channel_login}"
             headers = {"User-Agent": f"StreamTail/{version}"}
             async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=15.0) as client:
@@ -455,13 +456,9 @@ class TwitchIRCClient:
                     # not self._history_loaded_once"), а при всех последующих
                     # реконнектах (обрывы IRC-сокета случаются часто — см. лог)
                     # те же самые ~50 сообщений заново публиковались как "живые".
-                    # Из-за этого TTS и оверлей заново озвучивали/показывали весь
-                    # предыдущий чат при каждом реконнекте Twitch, пока приложение
-                    # не перезапускали. Дедуп по msg_id (общий с live-потоком из
-                    # PRIVMSG) гарантирует, что каждое сообщение попадёт в шину
-                    # событий только один раз, а флаг is_history=False проставляется
-                    # только для по-настоящему новых сообщений, не встречавшихся
-                    # раньше ни в истории, ни в live-потоке.
+                    # При повторной загрузке не проигрываем накопившийся за долгое
+                    # отключение хвост как новые сообщения. Короткий разрыв всё ещё
+                    # может восстановить сообщения, пришедшие в последние 30 секунд.
                     first_load = not self._history_loaded_once
                     self._history_loaded_once = True
 
@@ -478,7 +475,7 @@ class TwitchIRCClient:
                             self._processed_msg_ids.popitem(last=False)
 
                         if not first_load:
-                            msg.is_history = False
+                            msg.is_history = msg.timestamp < request_started_ms - 30_000
 
                         bus.emit("chat.message_received", msg.to_dict())
         except Exception as e:

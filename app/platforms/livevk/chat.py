@@ -57,7 +57,7 @@ class LiveVKChatClient:
         logger.info("VK Live Chat: сокет-слушатель остановлен.")
 
     def _build_auth_headers(self) -> dict:
-        return self.plugin.headers
+        return self.plugin.chat_headers
 
     async def _ensure_owner_id(self) -> str:
         if not self.plugin.owner_id:
@@ -390,6 +390,8 @@ class LiveVKChatClient:
                                         if msg:
                                             bus.emit("chat.message_received", msg.to_dict())
                                 break
+                        elif resp.status_code == 401:
+                            self._warn_unauthorized_credentials()
                     except Exception:
                         pass
         except Exception:
@@ -602,14 +604,20 @@ class LiveVKChatClient:
         if unauthorized and not chat_channels and (
             not self._last_unauthorized_warning or now - self._last_unauthorized_warning >= 300
         ):
-            logger.warning(
-                "VK Live Chat: API отклонил запросы чата с HTTP 401 и канал чата не найден. "
-                "Проверьте актуальность VK-токена/cookies и доступность чата трансляции."
-            )
-            self._last_unauthorized_warning = now
+            self._warn_unauthorized_credentials()
 
         logger.debug(f"VK Live Chat: топики={chat_channels}, ws_token={'получен' if ws_token else 'не получен'}.")
         return chat_channels, ws_token
+
+    def _warn_unauthorized_credentials(self) -> None:
+        now = time.monotonic()
+        if self._last_unauthorized_warning and now - self._last_unauthorized_warning < 300:
+            return
+        logger.warning(
+            "VK Live Chat: API вернул HTTP 401. Cookies/API-токен устарел или не имеет доступа; "
+            "обновите credentials в настройках."
+        )
+        self._last_unauthorized_warning = now
 
     async def _websocket_loop(self):
         backoff = ReconnectBackoff(initial=5, max_backoff=120, label="VK Live Chat")
@@ -828,10 +836,57 @@ class LiveVKChatClient:
 
             text_blocks = []
 
+            def append_content(value, fallback_name=""):
+                if isinstance(value, str):
+                    content = value.strip()
+                    if content.startswith(("[", "{")):
+                        try:
+                            decoded = json.loads(content)
+                        except (TypeError, ValueError):
+                            decoded = None
+                        if decoded is not None:
+                            append_content(decoded, fallback_name)
+                            return
+                    if content:
+                        text_blocks.append(content)
+                    return
+
+                if isinstance(value, list):
+                    if value and isinstance(value[0], str):
+                        append_content(value[0], fallback_name)
+                    else:
+                        for item in value:
+                            append_content(item, fallback_name)
+                    return
+
+                if not isinstance(value, dict):
+                    return
+
+                image = value.get("image") or value.get("smile") or value.get("emote")
+                if isinstance(image, dict):
+                    value = {**image, **value}
+                image_url = (
+                    value.get("mediumUrl") or value.get("smallUrl")
+                    or value.get("largeUrl") or value.get("url")
+                )
+                if image_url:
+                    name = value.get("name") or value.get("fullName") or fallback_name or "smile"
+                    text_blocks.append(build_emote_img(str(image_url), str(name)))
+                    return
+
+                nested_content = value.get("content")
+                if nested_content is not None and nested_content is not value:
+                    append_content(nested_content, value.get("name") or fallback_name)
+                    return
+
+                text_value = value.get("text") or value.get("value")
+                if isinstance(text_value, (str, list, dict)):
+                    append_content(text_value, fallback_name)
+
             for direct_field in ("text", "content", "message", "body"):
                 val = pub_data.get(direct_field)
                 if isinstance(val, str) and val.strip():
-                    text_blocks.append(val.strip())
+                    append_content(val)
                     break
 
             if not text_blocks:
@@ -850,10 +905,13 @@ class LiveVKChatClient:
                                     continue
 
                             # 2. Разбор блоков эмодзи / смайлов (smile, emoji, emote)
-                            elif block_type in ("smile", "emoji", "emote"):
+                            elif block_type in ("smile", "emoji", "emote", "image"):
                                 s_id = str(block.get("id") or "")
                                 s_name = block.get("name") or ""
                                 s_url = block.get("mediumUrl") or block.get("smallUrl") or block.get("largeUrl") or ""
+                                image_data = block.get("image")
+                                if not s_url and isinstance(image_data, dict):
+                                    s_url = image_data.get("mediumUrl") or image_data.get("smallUrl") or image_data.get("largeUrl") or ""
 
                                 # Если URL не пришел в сообщении, ищем его в предзагруженной базе канала
                                 if not s_url and s_id and s_id in self._smiles_db:
@@ -868,7 +926,10 @@ class LiveVKChatClient:
                                     s_name = s_name or "smile"
                                     text_blocks.append(build_emote_img(s_url, s_name))
                                 else:
-                                    text_blocks.append(f":{s_name or 'smile'}:")
+                                    before_parse = len(text_blocks)
+                                    append_content(block, s_name or "smile")
+                                    if len(text_blocks) == before_parse:
+                                        text_blocks.append(f":{s_name or 'smile'}:")
                                 continue
 
                             # 3. Разбор блоков ссылок (link)
@@ -881,23 +942,7 @@ class LiveVKChatClient:
                             # 4. Разбор стандартного текста (text) и остальных элементов
                             content_raw = block.get("content") or block.get("text") or block.get("val") or ""
                             if content_raw:
-                                if isinstance(content_raw, str):
-                                    content_str = content_raw.strip()
-                                    if content_str.startswith("[") and content_str.endswith("]"):
-                                        try:
-                                            parsed_content = json.loads(content_str)
-                                            if isinstance(parsed_content, list) and parsed_content:
-                                                text_blocks.append(str(parsed_content[0]))
-                                            else:
-                                                text_blocks.append(content_str)
-                                        except Exception:
-                                            text_blocks.append(content_str)
-                                    else:
-                                        text_blocks.append(content_str)
-                                elif isinstance(content_raw, list) and content_raw:
-                                    text_blocks.append(str(content_raw[0]))
-                                else:
-                                    text_blocks.append(str(content_raw))
+                                append_content(content_raw, block.get("name", ""))
 
                         elif isinstance(block, str) and block.strip():
                             text_blocks.append(block.strip())

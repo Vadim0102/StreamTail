@@ -65,3 +65,12 @@
    • Способ Б (НЕОФИЦИАЛЬНЫЙ API):
      - Откройте Kick.com, войдите в аккаунт, откройте консоль разработчика браузера (F12) -> вкладка Network (Сеть).
      - Найдите любой исходящий запрос к сайту, скопируйте значение заголовка "Cookie" и вставьте его в поле "Токен" в StreamTail.
+
+💸 7. DONATIONALERTS (Подключение событий донатов):
+   • Войдите в аккаунт стримера на https://www.donationalerts.com/.
+   • Откройте https://www.donationalerts.com/application/clients и зарегистрируйте приложение.
+   • В настройках приложения задайте Redirect URI: http://localhost:19234/callback.
+   • Скопируйте Client ID и Client Secret в StreamTail → Настройки → Интеграции → DonationAlerts.
+   • Откройте вкладку "Авторизация", нажмите "Авторизоваться" напротив DonationAlerts и подтвердите oauth-user-show и oauth-donation-subscribe.
+   • Включите DonationAlerts в настройках и сохраните изменения. Старые токены виджета и Socket.IO-подключение не поддерживаются.
+   • OAuth-токен и Client Secret дают доступ к аккаунту: не публикуйте их и не отправляйте другим людям.

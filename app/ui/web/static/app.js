@@ -87,16 +87,128 @@ function renderChatText(value) {
         part.startsWith('<img class="chat-emote"') ? part : escapeHtml(part)
     ).join("");
 }
+function renderTenorText(value, media) {
+    const command = /^\/tenor\s+(\d{4,22})$/i.exec(String(value ?? "").trim());
+    const isTenorMedia = rawUrl => {
+        try {
+            const url = new URL(rawUrl);
+            return url.protocol === "https:" && /^media\d*\.tenor\.com$/i.test(url.hostname);
+        } catch {
+            return false;
+        }
+    };
+    if (!command || String(media?.id) !== command[1]) return renderChatText(value);
+    const gif = isTenorMedia(media.gif) ? media.gif : "";
+    const video = isTenorMedia(media.webm) ? media.webm : isTenorMedia(media.mp4) ? media.mp4 : "";
+    if (gif) return `<img class="chat-tenor" src="${escapeHtml(gif)}" alt="${escapeHtml(media.alt || "GIF Tenor")}" loading="lazy" referrerpolicy="no-referrer">`;
+    if (video) return `<video class="chat-tenor" src="${escapeHtml(video)}" autoplay muted loop playsinline aria-label="${escapeHtml(media.alt || "GIF Tenor")}"></video>`;
+    return renderChatText(value);
+}
 function markMessageDeleted(message) {
     message.style.opacity = "0.45";
     message.style.textDecoration = "line-through";
     message.querySelectorAll(".moderation button").forEach(button => { button.disabled = true; });
 }
+const reactionUpdates = new Map();
+function renderReactionUpdate(data) {
+    const platform = String(data.platform || "").toLowerCase();
+    const reactions = Array.isArray(data.reactions) ? data.reactions : [];
+    if (!platform || !reactions.length) reactionUpdates.delete(platform);
+    else reactionUpdates.set(platform, reactions);
+    let bar = $("reaction-bar");
+    if (!bar) {
+        bar = document.createElement("div");
+        bar.id = "reaction-bar";
+        bar.className = "reaction-bar";
+        $("messages").insertAdjacentElement("afterend", bar);
+    }
+    bar.replaceChildren();
+    for (const [platformId, values] of reactionUpdates) {
+        const item = document.createElement("span");
+        item.className = "reaction-platform";
+        item.title = platformId;
+        item.textContent = `${platformId}: ${values.map(reaction => `${reaction.emoji} ${reaction.count}`).join("  ")}`;
+        bar.append(item);
+    }
+    bar.hidden = reactionUpdates.size === 0;
+}
 function showTab(name) {
     document.querySelectorAll(".tab-content").forEach(el => el.classList.toggle("active", el.id === name));
     document.querySelectorAll(".tab").forEach(el => el.classList.toggle("active", el.dataset.tab === name));
 }
-document.querySelectorAll(".tab").forEach(button => button.onclick = () => { showTab(button.dataset.tab); if (button.dataset.tab === "settings" && !(settingsDirty && configLoaded)) loadConfig(); if (button.dataset.tab === "auth") loadAuth(); });
+function setupSettingsCategories() {
+    const settings = $("settings");
+    const profileBar = settings.querySelector(".profile-bar");
+    if (!profileBar || settings.querySelector(".settings-categories")) return;
+    const categories = [
+        ["general", "Основные и OBS"],
+        ["chat", "Чат"],
+        ["credentials", "Credentials"],
+        ["platforms", "Платформы"],
+        ["tts", "Озвучка"],
+        ["integrations", "Интеграции"],
+        ["ai", "ИИ · WIP"],
+        ["advanced", "Дополнительно"],
+    ];
+    const nav = document.createElement("nav");
+    nav.className = "settings-categories";
+    nav.setAttribute("aria-label", "Категории настроек");
+    const panels = new Map(categories.map(([key]) => {
+        const panel = document.createElement("section");
+        panel.className = `settings-panel${key === "general" ? " active" : ""}`;
+        panel.dataset.settingsPanel = key;
+        return [key, panel];
+    }));
+    for (const [key, label] of categories) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = `settings-category${key === "general" ? " active" : ""}`;
+        button.dataset.settingsCategory = key;
+        button.textContent = label;
+        button.onclick = () => {
+            nav.querySelectorAll(".settings-category").forEach(item =>
+                item.classList.toggle("active", item === button)
+            );
+            panels.forEach((panel, panelKey) => panel.classList.toggle("active", panelKey === key));
+        };
+        nav.append(button);
+    }
+    let activeCategory = "general";
+    let node = profileBar.nextElementSibling;
+    while (node) {
+        const next = node.nextElementSibling;
+        if (node.matches("h3")) {
+            const title = node.textContent.toLowerCase();
+            if (title.includes("функции чата")) activeCategory = "chat";
+            else if (title.includes("credentials")) activeCategory = "credentials";
+            else if (title.includes("платформы")) activeCategory = "platforms";
+            else if (title.includes("озвучка")) activeCategory = "tts";
+            else if (title.includes("вебхуки")) activeCategory = "integrations";
+            else if (title.includes("избранные")) activeCategory = "advanced";
+        }
+        panels.get(activeCategory).append(node);
+        node = next;
+    }
+    const integrations = panels.get("integrations");
+    integrations.insertAdjacentHTML("afterbegin",
+        '<h3 class="subheading">DonationAlerts и донаты</h3><p class="muted">Подключение событий донатов в мультичат и OBS. Авторизация хранится локально в зашифрованной базе настроек.</p><div id="donation-settings" class="platform-settings"></div>'
+    );
+    panels.get("ai").innerHTML =
+        '<h3 class="subheading">ИИ-контроллер чата и голосовой ассистент</h3><div class="wip-card"><strong>WIP · пока не подключено</strong><p>Планируется настраиваемый модератор чата с правилами и журналом решений, а также голосовой ассистент. Эти функции пока не запускаются и не отправляют данные сторонним ИИ-сервисам.</p></div>';
+    profileBar.after(nav);
+    let previous = nav;
+    for (const [key] of categories) {
+        previous.after(panels.get(key));
+        previous = panels.get(key);
+    }
+}
+setupSettingsCategories();
+document.querySelectorAll(".tab").forEach(button => button.onclick = () => {
+    showTab(button.dataset.tab);
+    if (button.dataset.tab === "settings" && !(settingsDirty && configLoaded)) loadConfig();
+    if (button.dataset.tab === "auth") loadAuth();
+    if (button.dataset.tab === "users") loadUsers();
+});
 
 async function refresh() {
     try {
@@ -113,11 +225,12 @@ async function refresh() {
                 color: item.color || platformStyle[platformType]?.color || "#89b4fa"
             };
             const statusLabel = data.custom_status || (live ? "В ЭФИРЕ" : data.error ? "НЕТ СВЯЗИ" : "ОФФЛАЙН");
-            return `<article class="platform ${live ? "live" : ""}" style="--brand:${style.color}">
+            return `<article class="platform ${live ? "live" : ""} ${item.enabled ? "" : "disabled"}" style="--brand:${style.color}">
+                <img class="platform-preview" alt="" aria-hidden="true" loading="lazy">
                 <div class="platform-top"><span class="platform-brand">${platformIcon(item.name, "platform-icon large", item.color)}<span>${escapeHtml(item.label || item.name)}</span></span><label class="platform-toggle"><input type="checkbox" data-enabled="${escapeHtml(item.name)}" ${item.enabled ? "checked" : ""}><span>${item.enabled ? "Включена" : "Выключена"}</span></label></div>
                 <div class="platform-state-row"><span class="platform-state ${live ? "status-live" : data.error ? "status-warning" : "status-offline"}">${escapeHtml(statusLabel)}</span></div>
                 <h3>${escapeHtml(data.title || "Трансляция не запущена")}</h3><p class="platform-game">${escapeHtml(data.game || "Категория не задана")}</p>
-                ${data.error ? `<p class="platform-error" title="${escapeHtml(data.error)}">${escapeHtml(data.error)}</p>` : ""}
+                ${data.error || item.load_error ? `<p class="platform-error" title="${escapeHtml(data.error || "Плагин подключения не загружен")}">${escapeHtml(data.error || "Плагин подключения не загружен; проверьте лог приложения.")}</p>` : ""}
                 <div class="platform-foot"><span>${live ? `👁 ${escapeHtml(data.viewers ?? 0)} зрителей` : escapeHtml(item.channel || "Канал не настроен")}</span><span class="live-dot ${live ? "on" : ""}"></span></div>
                 <div class="platform-controls">
                     <input data-stream-title="${escapeHtml(item.name)}" aria-label="Название для ${escapeHtml(item.name)}" placeholder="Название трансляции" value="${escapeHtml(streamDrafts.get(`${instanceKey}:title`) ?? data.title ?? "")}">
@@ -128,6 +241,16 @@ async function refresh() {
                     ${data.can_stop ? `<button class="danger" data-stream-action="stop" data-platform="${escapeHtml(item.name)}">Остановить эфир</button>` : ""}
                 </div></article>`;
         }).join("") || '<div class="empty">Платформы не загружены.</div>';
+        document.querySelectorAll("#platforms .platform").forEach((card, index) => {
+            const preview = platforms[index].preview_url || "";
+            const image = card.querySelector(".platform-preview");
+            if (preview) {
+                image.src = preview;
+                image.onerror = () => image.remove();
+            } else {
+                image.remove();
+            }
+        });
         document.querySelectorAll("[data-enabled]").forEach(input => input.onchange = async () => {
             const platform = input.dataset.enabled;
             input.disabled = true;
@@ -200,6 +323,10 @@ function connectChat() {
     const messageElementId = (platform, id) => `chat-${encodeURIComponent(platform)}-${encodeURIComponent(id)}`;
     ws.onmessage = event => {
         const data = JSON.parse(event.data);
+        if (data.action === "reaction_update") {
+            renderReactionUpdate(data);
+            return;
+        }
         if (data.action === "update_id") {
             const message = $(messageElementId(String(data.platform || "").toLowerCase(), data.old_id));
             if (message) {
@@ -237,21 +364,56 @@ function connectChat() {
         line.dataset.author = String(data.author?.name || "Аноним").toLowerCase();
         const platform = escapeHtml(platformName), userId = escapeHtml(data.author?.id || data.author?.name || "");
         const authorName = data.author?.name || "Аноним";
-        const badges = Array.isArray(data.author?.badges) ? data.author.badges.map(badge => {
+        let badges = Array.isArray(data.author?.badges) ? data.author.badges.map(badge => {
             const badgeName = typeof badge === "string" ? badge : badge?.name || badge?.title || "";
             const label = badgeName.toLowerCase();
             const glyph = label.includes("owner") || label.includes("broadcaster") ? "♛" : label.includes("mod") ? "◆" : label.includes("sub") ? "★" : "•";
             return `<span class="user-badge" title="${escapeHtml(badgeName)}">${glyph}</span>`;
         }).join("") : "";
+        const profileRole = String(data.author?.profile_role || "");
+        if (profileRole && profileRole.toLowerCase() !== "viewer") {
+            badges += `<span class="user-badge profile-role" title="Роль">${escapeHtml(profileRole)}</span>`;
+        }
         const platformColor = platformInfo?.color || platformStyle[platformType]?.color || "#89b4fa";
         line.style.setProperty("--brand", platformColor);
-        line.innerHTML = `<div class="message-main"><span class="message-platform" title="${escapeHtml(platformInfo?.label || platformType)}">${platformIcon(platformType, "platform-icon", platformColor)}${channel ? `<span class="message-channel">${escapeHtml(channel)}</span>` : ""}</span><span class="message-copy"><b>${escapeHtml(authorName)}</b>${badges}<span class="message-text">${renderChatText(data.text || "")}</span></span></div><span class="moderation"><button data-action="delete" data-platform="${platform}" data-id="${escapeHtml(data.id)}" title="Удалить">×</button><button data-action="timeout" data-platform="${platform}" data-id="${userId}" title="Таймаут">T</button><button data-action="ban" data-platform="${platform}" data-id="${userId}" title="Бан">B</button></span>`;
+        line.innerHTML = `<div class="message-main"><span class="message-platform" title="${escapeHtml(platformInfo?.label || platformType)}">${platformIcon(platformType, "platform-icon", platformColor)}${channel ? `<span class="message-channel">${escapeHtml(channel)}</span>` : ""}</span><span class="message-copy"><b>${escapeHtml(authorName)}</b>${badges}<span class="message-text">${renderTenorText(data.text || "", data.tenor_media)}</span></span></div><span class="moderation"><button data-action="profile" data-platform="${platformType}" data-id="${userId}" title="Профиль пользователя">U</button><button data-action="delete" data-platform="${platform}" data-id="${escapeHtml(data.id)}" title="Удалить">×</button><button data-action="timeout" data-platform="${platform}" data-id="${userId}" title="Таймаут">T</button><button data-action="ban" data-platform="${platform}" data-id="${userId}" title="Бан">B</button></span>`;
+        if (/^#[0-9a-f]{6}$/i.test(data.user_color || "")) {
+            line.querySelector(".message-copy b").style.color = data.user_color;
+        }
         const box = $("messages");
         const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 90;
         box.appendChild(line);
         while (box.children.length > 500) box.firstChild.remove();
         if (stick) box.scrollTop = box.scrollHeight;
-        line.querySelectorAll("[data-action]").forEach(button => button.onclick = () => {
+        line.querySelectorAll("[data-action]").forEach(button => button.onclick = async () => {
+            if (button.dataset.action === "profile") {
+                try {
+                    const { users } = await request("/api/users");
+                    const linked = users.some(user => user.identities.some(identity =>
+                        identity.platform === button.dataset.platform
+                        && identity.platform_user_id === data.author?.id
+                    ));
+                    if (!linked) {
+                        const displayName = prompt("Отображаемый ник пользователя:", authorName)?.trim();
+                        if (displayName) {
+                            await request("/api/users", {
+                                method: "POST",
+                                body: JSON.stringify({
+                                    display_name: displayName,
+                                    role: "viewer",
+                                    color: "#89b4fa",
+                                    platform: button.dataset.platform,
+                                    platform_user_id: data.author?.id || authorName,
+                                    platform_username: authorName
+                                })
+                            });
+                        }
+                    }
+                    showTab("users");
+                    await loadUsers();
+                } catch (error) { notify(error.message, "error"); }
+                return;
+            }
             if (button.dataset.action === "ban" && !confirm(`Забанить «${authorName}» на ${platformName}?`)) return;
             socket.send(JSON.stringify({ action: button.dataset.action, platform: button.dataset.platform, ...(button.dataset.action === "delete" ? { msg_id: button.dataset.id } : { user_id: button.dataset.id, duration: 600 }) }));
         });
@@ -273,8 +435,17 @@ async function loadConfig() {
         themeOptions = data.themes || [];
         configData.app ||= {};
         configData.platforms ||= {};
+        configData.credentials ||= [];
         configData.tts ||= {};
         configData.overlay ||= {};
+        configData.chat_features ||= {};
+        configData.chat_features.foxviewer_gifs ??= true;
+        configData.donations = {
+            enabled: false, token: "", client_id: "", client_secret: "", minimum_amount: 0,
+            show_amount: true, show_message: true, read_message: true,
+            ...configData.donations
+        };
+        delete configData.donations.token_type;
         configData.announcements ||= {};
         configData.favorites ||= {};
         configData.app.check_interval ??= 15;
@@ -354,6 +525,8 @@ const configLabels = {
     enabled: "Платформа включена", client_id: "OAuth Client ID", client_secret: "OAuth Client Secret",
     twitch: "Twitch", youtube: "YouTube", livevk: "VK Live", kick: "Kick", goodgame: "GoodGame", rutube: "RUTUBE",
     token: "Токен / Cookies", channel: "Имя канала или @handle", channel_id: "Имя канала или ID",
+    credential_id: "Credentials для платформы", chat_credential_id: "Credentials для чата",
+    name: "Название записи", secret: "Cookies / API-токен", platform: "Платформа credentials",
     owner_id: "Имя канала или Owner ID", broadcast_id: "ID выбранного видео/стрима",
     proxy_url: "Глобальный прокси (HTTP / SOCKS5)", check_interval: "Интервал проверки статуса (сек)",
     overlay_token: "Секретный токен оверлея", remote_overlay_url: "URL удалённого оверлея",
@@ -362,6 +535,12 @@ const configLabels = {
     voice: "Голос", rate: "Скорость речи", volume: "Громкость", audio_device: "Устройство вывода",
     command_prefixes: "Префиксы команд (символы или через запятую)",
     hide_commands: "Скрывать команды в оверлее",
+    foxviewer_gifs: "GIF и стикеры Tenor (/tenor <ID>)",
+    minimum_amount: "Минимальная сумма (в основной валюте)",
+    show_amount: "Показывать сумму в сообщении чата",
+    show_message: "Показывать текст доната",
+    read_message: "Озвучивать текст доната через TTS",
+    donation_token: "OAuth access token (необязательно, если используется OAuth)",
     display_name: "Короткое имя подключения", brand_color: "Цвет подключения",
     read_author: "Озвучивать имя автора", max_length: "Максимальная длина сообщения",
     max_queue: "Лимит очереди", skip_bots: "Пропускать ботов", skip_commands: "Пропускать команды",
@@ -370,6 +549,41 @@ const configLabels = {
     regex_filter: "Фильтр Regex", platforms: "Площадки для озвучки", games: "Избранные категории"
 };
 function configPathAttr(path) { return `data-config-path="${escapeHtml(JSON.stringify(path))}"`; }
+function platformInstructions(platformType) {
+    const instructions = {
+        twitch: {
+            title: "Создание приложения и OAuth",
+            body: '<ol><li>Откройте <a href="https://dev.twitch.tv/console" target="_blank" rel="noopener noreferrer">Twitch Developer Console</a> и зарегистрируйте приложение.</li><li>В OAuth Redirect URLs добавьте <code>http://localhost:19234/callback</code>, категория — Application Integration.</li><li>В Manage скопируйте Client ID и создайте Client Secret. Секрет показывается только один раз.</li><li>Укажите оба значения в настройках, задайте логин канала и запустите авторизацию во вкладке «Авторизация».</li></ol>'
+        },
+        youtube: {
+            title: "Создание приложения Google и получение OAuth",
+            body: '<ol><li>В <a href="https://console.cloud.google.com/" target="_blank" rel="noopener noreferrer">Google Cloud Console</a> создайте проект и включите YouTube Data API v3.</li><li>Настройте экран OAuth-согласия; если приложение в режиме тестирования, добавьте аккаунт стримера в список тестовых пользователей.</li><li>Создайте OAuth Client ID типа Web application и добавьте URI <code>http://localhost:19234/callback</code>.</li><li>Скопируйте Client ID и Client Secret в настройки StreamTail, укажите канал или @handle и выполните OAuth на вкладке «Авторизация».</li></ol>'
+        },
+        livevk: {
+            title: "Получение токена VK Видео Live",
+            body: '<p>Самый простой вариант — открыть <a href="https://live.vkvideo.ru" target="_blank" rel="noopener noreferrer">live.vkvideo.ru</a> в браузере с авторизованным аккаунтом, открыть инструменты разработчика → Application → Local Storage → live.vkvideo.ru и скопировать значение ключа <code>auth</code> целиком в поле токена.</p><p>Либо создайте приложение на <a href="https://dev.live.vkvideo.ru/apps" target="_blank" rel="noopener noreferrer">портале разработчиков VK Видео</a>, задайте Redirect URI <code>http://localhost:19234/callback</code>, укажите Client ID и Client Secret и запустите OAuth во вкладке «Авторизация».</p>'
+        },
+        kick: {
+            title: "Создание приложения Kick и получение OAuth",
+            body: '<ol><li>Войдите в <a href="https://kick.com/settings/developer" target="_blank" rel="noopener noreferrer">кабинет разработчика Kick</a> и зарегистрируйте приложение.</li><li>Укажите Redirect URI <code>http://localhost:19234/callback</code>.</li><li>Перенесите Client ID и Client Secret в настройки StreamTail и запустите авторизацию во вкладке «Авторизация».</li><li>Укажите slug канала (часть адреса после kick.com/). Предпочитайте OAuth; не передавайте токены и cookies третьим лицам.</li></ol>'
+        },
+        goodgame: {
+            title: "Регистрация OAuth-приложения GoodGame",
+            body: '<ol><li>В настройках профиля <a href="https://goodgame.ru/" target="_blank" rel="noopener noreferrer">GoodGame</a> откройте раздел OAuth/приложений и зарегистрируйте новое приложение.</li><li>Задайте Redirect URI <code>http://localhost:19234/callback</code>.</li><li>Скопируйте Client ID и Client Secret в настройки StreamTail, укажите канал и выполните OAuth во вкладке «Авторизация».</li></ol>'
+        },
+        rutube: {
+            title: "Получение данных RUTUBE Studio",
+            body: '<ol><li>Укажите имя или ID публичного канала. Для управления эфиром также привяжите его ID из адреса вида <code>studio.rutube.ru/stream/&lt;ID&gt;</code>.</li><li>Войдите в <a href="https://studio.rutube.ru/" target="_blank" rel="noopener noreferrer">RUTUBE Studio</a> и скопируйте cookies текущей сессии в поле «Токен / Cookies» (можно использовать экспорт cookies в формате JSON или Netscape).</li><li>Cookies дают доступ к аккаунту: храните их как пароль, не публикуйте и отзывайте сессию при подозрении на утечку.</li></ol>'
+        },
+        custom: {
+            title: "Настройка собственного API или WebSocket",
+            body: '<p>Создайте подключение и укажите URL и метод запроса статуса, затем JSON-пути к признаку эфира, названию, категории и зрителям. Для чата выберите WebSocket или опрос, задайте URL, пути сообщений и (при необходимости) шаблон отправки.</p><p>Если сервис защищён, создайте там API-токен и передайте его через заголовки запроса. Используйте только доверенные HTTPS/WSS-адреса и не вставляйте секреты в публичные профили.</p>'
+        }
+    };
+    const content = instructions[platformType];
+    if (!content) return "";
+    return `<details class="config-instructions"><summary>${escapeHtml(content.title)}</summary><div>${content.body}</div></details>`;
+}
 function renderDesktopSettings() {
     $("desktop-settings").innerHTML = `<section class="platform-config"><div class="platform-config-grid">
         <label class="config-field config-field-wide"><span><input id="hide-to-tray" type="checkbox" ${uiPreferences.hide_to_tray ? "checked" : ""}> Сворачивать в трей при закрытии окна</span></label>
@@ -454,7 +668,9 @@ function renderOverlayLinks() {
     }));
 }
 function renderConfigField(path, key, value, section) {
-    const labelText = key === "proxy_url"
+    const labelText = section === "donations" && key === "token"
+        ? configLabels.donation_token
+        : key === "proxy_url"
         ? section === "tts"
             ? "Прокси для TTS (только HTTP/HTTPS)"
             : section === "app"
@@ -463,6 +679,10 @@ function renderConfigField(path, key, value, section) {
         : configLabels[key] || key.replaceAll("_", " ");
     const label = escapeHtml(labelText);
     const attrs = configPathAttr(path);
+    if (section === "donations" && key === "token_type") {
+        const selected = value === "alert_widget" ? "alert_widget" : "minor";
+        return `<label class="config-field"><span>${label}</span><select ${attrs}><option value="minor" ${selected === "minor" ? "selected" : ""}>API-токен</option><option value="alert_widget" ${selected === "alert_widget" ? "selected" : ""}>Токен виджета</option></select></label>`;
+    }
     if (key === "proxy_url") {
         const rawProxy = String(value ?? "").trim().replace(/^(['"])(.*)\1$/, "$2").trim();
         const mode = !rawProxy ? "system"
@@ -504,7 +724,7 @@ function renderConfigField(path, key, value, section) {
         const rows = Array.isArray(value) ? Math.max(3, Math.min(8, value.length + 1)) : 4;
         return `<label class="config-field config-field-wide"><span>${label} (JSON)</span><textarea ${attrs} data-config-type="json" rows="${rows}">${escapeHtml(JSON.stringify(value, null, 2))}</textarea></label>`;
     }
-    const isCookie = key === "token" || /cookie/i.test(key);
+    const isCookie = (key === "token" && section !== "donations") || /cookie/i.test(key);
     const isSecret = /secret|password|token|key|webhook/i.test(key);
     const isWide = isCookie || key === "template" || key === "regex_filter" || key === "blacklisted_users";
     if (isCookie) {
@@ -515,7 +735,7 @@ function renderConfigField(path, key, value, section) {
         return `<label class="config-field config-field-wide"><span>${label}</span><textarea ${attrs} data-config-type="string" rows="${key === "template" ? 6 : 3}">${escapeHtml(value ?? "")}</textarea></label>`;
     }
     const type = typeof value === "number" ? "number" : isSecret ? "password" : "text";
-    const min = key === "check_interval" ? ' min="5"' : "";
+    const min = key === "check_interval" ? ' min="5"' : key === "minimum_amount" ? ' min="0" step="0.01"' : "";
     if (type === "password") {
         const masked = value === "********";
         return `<div class="config-field"><span>${label}</span><div class="secret-input"><input ${attrs}${min} data-config-type="string" ${masked ? 'data-secret-preserve="true"' : ""} type="password" value="${masked ? "" : escapeHtml(value ?? "")}" placeholder="${masked ? "Сохранённый секрет скрыт" : ""}">${masked ? '<span class="secret-hidden-badge">Сохранён · скрыт</span><button type="button" class="secondary" data-clear-secret>Удалить</button>' : '<button type="button" class="secondary" data-toggle-secret>Показать</button>'}</div>${masked ? '<small class="muted">Пустое поле оставляет сохранённый секрет без изменений.</small>' : ""}</div>`;
@@ -566,10 +786,75 @@ function renderOverlaySettings() {
     renderConfigSection("overlay-message-settings", "Отображение сообщений в оверлее", "overlay", configData.overlay);
     $("overlay-message-settings").insertAdjacentHTML("beforeend", '<button type="button" class="secondary" data-copy-command-settings="overlay-to-tts">Скопировать фильтр команд в TTS</button>');
 }
+function renderCredentialsSettings() {
+    const supported = [
+        ["twitch", "Twitch"],
+        ["youtube", "YouTube"],
+        ["kick", "Kick"],
+        ["livevk", "VK Live"],
+        ["goodgame", "GoodGame"],
+        ["rutube", "RUTUBE"]
+    ];
+    const credentials = Array.isArray(configData.credentials) ? configData.credentials : [];
+    const rows = credentials.map((item, index) => {
+        const path = ["credentials", index];
+        const platform = supported.some(([id]) => id === item.platform) ? item.platform : "twitch";
+        return `<section class="platform-config credential-item">
+            <h4>${escapeHtml(item.name || `Credentials ${index + 1}`)}</h4>
+            <input type="hidden" ${configPathAttr([...path, "id"])} data-config-type="string" value="${escapeHtml(item.id || "")}">
+            <div class="platform-config-grid">
+                ${renderConfigField([...path, "name"], "name", item.name || "", "credentials")}
+                <label class="config-field"><span>Платформа credentials</span><select ${configPathAttr([...path, "platform"])} data-config-type="string">${supported.map(([id, label]) => `<option value="${id}" ${platform === id ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+                ${renderConfigField([...path, "secret"], "secret", item.secret || "", "credentials")}
+                ${renderConfigField([...path, "client_id"], "client_id", item.client_id || "", "credentials")}
+                ${renderConfigField([...path, "client_secret"], "client_secret", item.client_secret || "", "credentials")}
+            </div>
+            <button type="button" class="secondary" data-remove-credential="${index}">Удалить credentials</button>
+        </section>`;
+    }).join("");
+    $("credentials-settings").innerHTML = `${rows}<section class="platform-config"><button type="button" id="add-credential">Добавить credentials</button><p class="muted">В одной записи можно хранить API access token/cookies и OAuth Client ID/Secret. Секреты маскируются в API и сохраняются локально зашифрованными. Поля Client ID/Secret используются вкладкой «Авторизация» и обновлением OAuth-токенов. Существующие значения Client ID/Secret в настройках платформ остаются резервным вариантом.</p><p class="muted">В настройках платформы выберите запись для API, а при необходимости — отдельную запись для чата. Если ничего не выбрано, используется первая запись платформы с соответствующим значением.</p></section>`;
+    bindSecretClearButtons($("credentials-settings"));
+    $("credentials-settings").querySelectorAll("[data-toggle-secret]").forEach(button => button.onclick = () => {
+        const field = button.parentElement.querySelector("input");
+        field.type = field.type === "password" ? "text" : "password";
+        button.textContent = field.type === "password" ? "Показать" : "Скрыть";
+    });
+    $("credentials-settings").querySelectorAll("[data-remove-credential]").forEach(button => button.onclick = () => {
+        configData.credentials.splice(Number(button.dataset.removeCredential), 1);
+        renderSettings();
+    });
+    $("add-credential").onclick = () => {
+        configData.credentials.push({
+            id: crypto.randomUUID(),
+            name: `Credentials ${configData.credentials.length + 1}`,
+            platform: "twitch",
+            secret: "",
+            client_id: "",
+            client_secret: ""
+        });
+        renderSettings();
+    };
+}
+function renderPlatformCredentialSelectors(instanceId, platformType, values) {
+    if (!["twitch", "youtube", "kick", "livevk", "goodgame", "rutube"].includes(platformType)) return "";
+    const credentials = (configData.credentials || []).filter(item => item.platform === platformType);
+    const renderSelect = (key, label) => {
+        const selected = credentials.some(item => item.id === values[key]) ? values[key] : credentials[0]?.id || "";
+        return `<label class="config-field"><span>${label}</span><select ${configPathAttr(["platforms", instanceId, key])} data-config-type="string"><option value="" ${selected ? "" : "selected"}>Не выбрано</option>${credentials.map(item => `<option value="${escapeHtml(item.id)}" ${selected === item.id ? "selected" : ""}>${escapeHtml(item.name || item.id)}</option>`).join("")}</select></label>`;
+    };
+    return renderSelect("credential_id", "Credentials платформы")
+        + renderSelect("chat_credential_id", "Credentials чата");
+}
 function renderSettings() {
     renderConfigSection("app-settings", "Основные настройки, сеть и OBS", "app", configData.app, { omit: ["version"], noTitle: true });
     renderOverlayLinks();
     renderOverlaySettings();
+    renderCredentialsSettings();
+    renderConfigSection("chat-features-settings", "Функции чата", "chat_features", configData.chat_features);
+    $("chat-features-settings").insertAdjacentHTML(
+        "beforeend",
+        '<p class="muted">StreamTail показывает GIF из команды /tenor <ID> в мультичате, OBS Dock и оверлее без браузерных расширений.</p>'
+    );
     const platformConfigs = configData.platforms ||= {};
     const defaults = {
         twitch: { enabled: true, channel: "", client_id: "", client_secret: "", proxy_url: "" },
@@ -597,14 +882,15 @@ function renderSettings() {
     </div></div>`;
     const sections = Object.entries(allPlatforms).map(([platform, values]) => {
         const platformType = platform.toLowerCase().split("__", 1)[0];
-        const fields = Object.entries(values).map(([key, value]) => renderConfigField(["platforms", platform, key], key, value, platform)).join("");
+        const fields = Object.entries(values).map(([key, value]) => renderConfigField(["platforms", platform, key], key, value, platform)).join("")
+            + renderPlatformCredentialSelectors(platform, platformType, values);
         const help = `${platformType === "youtube"
-            ? '<p class="muted config-help">Укажите имя канала или @handle: публичные эфиры и последние видео канала появятся в списке управления трансляциями. OAuth Client ID/Secret задаются здесь, затем запустите OAuth во вкладке «Авторизация».</p>'
+            ? '<p class="muted config-help">Укажите имя канала или @handle: публичные эфиры и последние видео канала появятся в списке управления трансляциями. Client ID/Secret можно задать в credentials выбранного подключения или оставить здесь как резервный вариант.</p>'
             : ""}`;
         const label = platformType === "custom"
             ? values.display_name || values.name || platformLabels.custom
             : platformType in platformLabels ? platformLabels[platformType] : platformType;
-        return `<section class="platform-config" data-platform-section="${escapeHtml(platform)}"><h4>${platformIcon(platformType, "platform-icon large", values.brand_color || values.color || null)}<span>${escapeHtml(label)}${platform.includes("__") ? ` — подключение ${escapeHtml(platform.split("__", 2)[1])}` : ""}</span></h4>${help}<div class="platform-config-grid">${fields}</div><button type="button" class="secondary" data-remove-platform="${escapeHtml(platform)}">Удалить подключение</button></section>`;
+        return `<section class="platform-config" data-platform-section="${escapeHtml(platform)}"><h4>${platformIcon(platformType, "platform-icon large", values.brand_color || values.color || null)}<span>${escapeHtml(label)}${platform.includes("__") ? ` — подключение ${escapeHtml(platform.split("__", 2)[1])}` : ""}</span></h4>${help}${platformInstructions(platformType)}<div class="platform-config-grid">${fields}</div><button type="button" class="secondary" data-remove-platform="${escapeHtml(platform)}">Удалить подключение</button></section>`;
     }).join("");
     $("platform-settings").innerHTML = controls + sections;
     const bindCookieButtons = container => container.querySelectorAll("[data-toggle-cookie]").forEach(button => button.onclick = () => {
@@ -681,12 +967,12 @@ function renderSettings() {
         platformConfigs[instanceId] = instanceConfig;
         const fields = Object.entries(instanceConfig)
             .map(([key, value]) => renderConfigField(["platforms", instanceId, key], key, value, platformType))
-            .join("");
+            .join("") + renderPlatformCredentialSelectors(instanceId, platformType, instanceConfig);
         const label = platformType === "custom" ? customName : platformLabels[platformType];
         const section = document.createElement("section");
         section.className = "platform-config";
         section.dataset.platformSection = instanceId;
-        section.innerHTML = `<h4>${escapeHtml(label)} — подключение ${suffix === 2 ? 1 : suffix - 1}</h4><div class="platform-config-grid">${fields}</div><button type="button" class="secondary" data-remove-platform="${escapeHtml(instanceId)}">Удалить подключение</button>`;
+        section.innerHTML = `<h4>${escapeHtml(label)} — подключение ${suffix === 2 ? 1 : suffix - 1}</h4>${platformInstructions(platformType)}<div class="platform-config-grid">${fields}</div><button type="button" class="secondary" data-remove-platform="${escapeHtml(instanceId)}">Удалить подключение</button>`;
         $("platform-settings").append(section);
         bindProxyFields(section);
         bindCookieButtons(section);
@@ -701,6 +987,8 @@ function renderSettings() {
     bindProxyFields(document);
     bindSecretClearButtons(document);
     renderTtsSettings();
+    renderConfigSection("donation-settings", "DonationAlerts", "donations", configData.donations, { omit: ["token_type"] });
+    $("donation-settings").insertAdjacentHTML("beforeend", '<details class="config-instructions"><summary>Почему требуется OAuth и как создать приложение</summary><div><ol><li>Откройте <a href="https://www.donationalerts.com/application/clients" target="_blank" rel="noopener noreferrer">страницу приложений DonationAlerts</a>, зарегистрируйте приложение и укажите Redirect URI <code>http://localhost:19234/callback</code>.</li><li>Скопируйте Client ID и Client Secret в поля выше. Секрет хранится локально в зашифрованной базе StreamTail.</li><li>Сохраните настройки, затем откройте вкладку «Авторизация» и нажмите «Авторизоваться» напротив DonationAlerts. В окне DonationAlerts подтвердите разрешения <code>oauth-user-show</code> и <code>oauth-donation-subscribe</code>.</li><li>Включите DonationAlerts и сохраните настройки. Старые виджет-токены и типы <code>minor</code>/<code>alert_widget</code> больше не подходят: сервис перешёл со старого Socket.IO на Centrifugo.</li></ol><p class="muted">События поступают напрямую в мультичат и OBS. Минимальная сумма задаётся в валюте DonationAlerts; вывод суммы и текста и озвучивание настраиваются отдельно.</p></div></details>');
     renderConfigSection("announcement-settings", "Вебхуки и анонсы", "announcements", configData.announcements, { noTitle: true });
     renderConfigSection("favorites-settings", "Избранные категории", "favorites", configData.favorites, { noTitle: true });
 }
@@ -789,18 +1077,30 @@ async function uploadThumbnail(platform, file, broadcastId = null) {
 }
 async function openStreamManager(platform) {
     $("dialog-title").textContent = `${platform} — управление трансляциями`;
-    $("platform-dialog-body").innerHTML = '<p class="muted">Загружаю список трансляций…</p>';
+    const platformType = platform.toLowerCase().split("__", 1)[0];
+    const initialChannel = configData.platforms?.[platform]?.channel || "";
+    $("platform-dialog-body").innerHTML = `${platformType === "youtube" ? `<form id="broadcast-channel-search" class="dialog-actions">
+        <input id="broadcast-channel-name" value="${escapeHtml(initialChannel)}" placeholder="Канал YouTube: @handle, URL или ID">
+        <button type="submit">Найти эфиры канала</button>
+    </form><p class="muted">Укажите чужой канал, чтобы показать его публичные эфиры и видео. Для привязки и управления приватным эфиром нужна авторизация его владельца.</p>` : ""}
+        <p id="broadcast-loading" class="muted">Загружаю список трансляций…</p><div id="broadcast-results"></div>`;
     platformDialog.showModal();
-    try {
-        const { broadcasts } = await request(`/api/platforms/${encodeURIComponent(platform)}/broadcasts`);
+    const loadBroadcasts = async channelName => {
+      $("broadcast-loading").textContent = "Загружаю список трансляций…";
+      try {
+        const query = platformType === "youtube" && channelName
+            ? `?channel_name=${encodeURIComponent(channelName)}`
+            : "";
+        const { broadcasts } = await request(`/api/platforms/${encodeURIComponent(platform)}/broadcasts${query}`);
         const boundId = platforms.find(item => item.name === platform)?.broadcast_id;
-        $("platform-dialog-body").innerHTML = `<div class="dialog-actions"><button data-create-stream="${escapeHtml(platform)}">Создать трансляцию (WIP)</button></div> 
-            <p class="muted">Выберите трансляцию, которая будет управляться StreamTail. Активная привязка отмечена.</p>
+        $("broadcast-loading").textContent = "";
+        $("broadcast-results").innerHTML = `<div class="dialog-actions"><button data-create-stream="${escapeHtml(platform)}">Создать трансляцию (WIP)</button></div>
+            <p class="muted">Выберите трансляцию. Активная привязка отмечена; эфиры чужих каналов доступны только для просмотра.</p>
             <div class="broadcast-list">${(broadcasts || []).map(item => `<article class="broadcast-row">
                 <div><strong>${escapeHtml(item.title || "Без названия")}</strong><span>${escapeHtml(item.channel_title ? `${item.channel_title} · ` : "")}${escapeHtml(item.status || "Статус неизвестен")}${item.id === boundId ? " · привязана" : ""}${item.managed === false ? " · внешний эфир (только просмотр)" : ""}</span></div>
                     <div><button class="secondary" data-select-broadcast="${escapeHtml(item.id)}" data-platform="${escapeHtml(platform)}">Привязать</button>${item.managed === false ? "" : `<button class="secondary" data-edit-broadcast="${escapeHtml(item.id)}" data-platform="${escapeHtml(platform)}">Редактировать</button>`}</div>
             </article>`).join("") || '<p class="muted">Трансляции не найдены.</p>'}</div>`;
-        $("platform-dialog-body").querySelector("[data-create-stream]").onclick = () => showStreamForm(platform, "create");
+        $("broadcast-results").querySelector("[data-create-stream]").onclick = () => showStreamForm(platform, "create");
         $("platform-dialog-body").querySelectorAll("[data-select-broadcast]").forEach(button => button.onclick = async () => {
             button.disabled = true;
             try {
@@ -808,13 +1108,23 @@ async function openStreamManager(platform) {
                 notify("Трансляция привязана.");
                 platformDialog.close();
                 await refresh();
-            } catch (error) { notify(error.message); button.disabled = false; }
+            } catch (error) { notify(error.message); button.disabled = false;             }
         });
-        $("platform-dialog-body").querySelectorAll("[data-edit-broadcast]").forEach(button => button.onclick = () => {
+        $("broadcast-results").querySelectorAll("[data-edit-broadcast]").forEach(button => button.onclick = () => {
             const broadcast = broadcasts.find(item => item.id === button.dataset.editBroadcast);
             if (broadcast) showStreamForm(platform, "edit", broadcast);
         });
-    } catch (error) { $("platform-dialog-body").innerHTML = `<p class="error">${escapeHtml(error.message)}</p>`; }
+      } catch (error) {
+        $("broadcast-loading").innerHTML = `<p class="error">${escapeHtml(error.message)}</p>`;
+      }
+    };
+    if (platformType === "youtube") {
+        $("broadcast-channel-search").onsubmit = event => {
+            event.preventDefault();
+            loadBroadcasts($("broadcast-channel-name").value.trim());
+        };
+    }
+    await loadBroadcasts(initialChannel);
 }
 async function showStreamForm(platform, mode, broadcast = {}) {
     const isYoutube = platform.toLowerCase().split("__", 1)[0] === "youtube";
@@ -876,12 +1186,13 @@ async function showStreamForm(platform, mode, broadcast = {}) {
 async function loadAuth() {
     let data;
     try { data = await request("/api/auth/status"); } catch (error) { $("auth-list").innerHTML = `<div class="empty">${escapeHtml(error.message)}</div>`; return; }
-    $("auth-list").innerHTML = Object.entries(data).map(([name, valid]) => `<div class="auth-row"><b>${escapeHtml(name)}</b><span class="${valid ? "status-live" : "status-offline"}">${valid ? "Авторизован" : "Нет токена"}</span><button data-auth="${escapeHtml(name)}">Авторизоваться</button></div>`).join("");
+    $("auth-list").innerHTML = Object.entries(data).map(([name, valid]) => `<div class="auth-row"><b>${name === "donationalerts" ? "DonationAlerts" : escapeHtml(name)}</b><span class="${valid ? "status-live" : "status-offline"}">${valid ? "Авторизован" : "Нет токена"}</span><button data-auth="${escapeHtml(name)}">Авторизоваться</button></div>`).join("");
     document.querySelectorAll("[data-auth]").forEach(button => button.onclick = async () => {
         button.disabled = true;
         try {
             const result = await request("/api/auth", { method: "POST", body: JSON.stringify({ platform: button.dataset.auth }) });
             if (!result.success) notify("Авторизация не удалась. Подробности записаны в лог.");
+            else if (button.dataset.auth === "donationalerts") notify("DonationAlerts авторизован. Centrifugo подключается.");
             else if (result.api_check === "failed") notify(`OAuth прошёл, но YouTube Data API отказал: ${result.api_error}`);
             else if (result.api_check === "ok") notify(`Авторизация и YouTube Data API работают. Найдено трансляций: ${result.broadcasts_count}.`);
             else notify("Авторизация завершена.");
@@ -945,6 +1256,89 @@ $("send-telegram").onclick = () => sendAnnouncement("/api/announcements/telegram
 async function loadLogs() { try { $("logs-output").textContent = (await request("/api/logs")).lines.join("\n"); } catch (error) { $("logs-output").textContent = error.message; } }
 $("load-logs").onclick = loadLogs;
 async function sendAnnouncement(path) { try { const result = await request(path, { method: "POST", body: JSON.stringify({ text: $("announcement-text").value }) }); $("announcement-status").textContent = result.message; } catch (error) { $("announcement-status").textContent = error.message; } }
+async function loadUsers() {
+    try {
+        const { users } = await request("/api/users");
+        $("users-list").innerHTML = users.map(user => `<article class="user-row" data-user-id="${escapeHtml(user.id)}">
+            <div class="user-fields"><label>Отображаемый ник<input data-user-display value="${escapeHtml(user.display_name)}" maxlength="80"></label>
+            <label>Роль<input data-user-role value="${escapeHtml(user.role)}" maxlength="32"></label>
+            <label>Цвет<input data-user-color type="color" value="${/^#[0-9a-f]{6}$/i.test(user.color) ? user.color : "#89b4fa"}"></label>
+            <div class="user-actions"><button type="button" data-save-user>Сохранить</button><button type="button" class="danger" data-delete-user>Удалить</button></div></div>
+            <div class="user-identities"><strong>Связанные аккаунты</strong>${user.identities.map(identity => `<div class="user-identity"><span>${escapeHtml(identity.platform)} · ${escapeHtml(identity.platform_username || identity.platform_user_id)} <small>${escapeHtml(identity.platform_user_id)}</small></span><button type="button" class="secondary" data-remove-identity="${identity.id}">Отвязать</button></div>`).join("") || '<span class="muted">Аккаунты не связаны.</span>'}
+            <form class="user-link-form"><select data-link-platform><option>twitch</option><option>youtube</option><option>kick</option><option>livevk</option><option>goodgame</option><option>rutube</option><option>donationalerts</option></select><input data-link-id placeholder="ID аккаунта" required><input data-link-name placeholder="Ник на площадке"><button type="submit" class="secondary">Связать</button></form></div></article>`).join("")
+            || '<div class="empty">Пользователей пока нет. Создайте профиль, чтобы связать аккаунты и задать отображаемое имя, роль и цвет.</div>';
+    } catch (error) {
+        $("users-list").innerHTML = `<div class="empty">${escapeHtml(error.message)}</div>`;
+    }
+}
+$("user-create-form").onsubmit = async event => {
+    event.preventDefault();
+    const platform = $("user-platform").value;
+    const platformUserId = $("user-platform-id").value.trim();
+    try {
+        await request("/api/users", {
+            method: "POST",
+            body: JSON.stringify({
+                display_name: $("user-display-name").value.trim(),
+                role: $("user-role").value.trim(),
+                color: $("user-color").value,
+                platform: platform || null,
+                platform_user_id: platformUserId || null,
+                platform_username: $("user-platform-name").value.trim()
+            })
+        });
+        event.currentTarget.reset();
+        $("user-role").value = "viewer";
+        $("user-color").value = "#89b4fa";
+        await loadUsers();
+        notify("Пользователь добавлен.");
+    } catch (error) { notify(error.message, "error"); }
+};
+$("refresh-users").onclick = loadUsers;
+$("users-list").addEventListener("click", async event => {
+    const row = event.target.closest(".user-row");
+    if (!row) return;
+    const userId = row.dataset.userId;
+    try {
+        if (event.target.closest("[data-save-user]")) {
+            await request(`/api/users/${encodeURIComponent(userId)}`, {
+                method: "PATCH",
+                body: JSON.stringify({
+                    display_name: row.querySelector("[data-user-display]").value.trim(),
+                    role: row.querySelector("[data-user-role]").value.trim(),
+                    color: row.querySelector("[data-user-color]").value
+                })
+            });
+            notify("Профиль пользователя сохранён.");
+            await loadUsers();
+        } else if (event.target.closest("[data-delete-user]")) {
+            if (!confirm("Удалить профиль и все связанные аккаунты?")) return;
+            await request(`/api/users/${encodeURIComponent(userId)}`, { method: "DELETE" });
+            await loadUsers();
+        } else if (event.target.dataset.removeIdentity) {
+            await request(`/api/users/${encodeURIComponent(userId)}/identities/${event.target.dataset.removeIdentity}`, { method: "DELETE" });
+            await loadUsers();
+        }
+    } catch (error) { notify(error.message, "error"); }
+});
+$("users-list").addEventListener("submit", async event => {
+    const form = event.target.closest(".user-link-form");
+    if (!form) return;
+    event.preventDefault();
+    const userId = form.closest(".user-row").dataset.userId;
+    try {
+        await request(`/api/users/${encodeURIComponent(userId)}/identities`, {
+            method: "POST",
+            body: JSON.stringify({
+                platform: form.querySelector("[data-link-platform]").value,
+                platform_user_id: form.querySelector("[data-link-id]").value.trim(),
+                platform_username: form.querySelector("[data-link-name]").value.trim()
+            })
+        });
+        await loadUsers();
+        notify("Аккаунт связан.");
+    } catch (error) { notify(error.message, "error"); }
+});
 $("create-profile").onclick = async () => { try { await request("/api/profiles", { method: "POST", body: JSON.stringify({ name: $("new-profile").value }) }); await loadConfig(); } catch (error) { notify(error.message); } };
 $("clone-profile").onclick = async () => { try { await request("/api/profiles/clone", { method: "POST", body: JSON.stringify({ name: $("new-profile").value, source_name: $("profiles").value }) }); await loadConfig(); } catch (error) { notify(error.message); } };
 $("switch-profile").onclick = async () => { try { await request("/api/profiles/switch", { method: "POST", body: JSON.stringify({ name: $("profiles").value }) }); await refresh(); await loadConfig(); } catch (error) { notify(error.message); } };

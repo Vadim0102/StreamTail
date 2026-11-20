@@ -327,6 +327,8 @@ class YouTubeApiClient:
         broadcast_status = "active" if active_only else "all"
         try:
             async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=15.0) as client:
+                if channel_name.strip():
+                    return await self.fetch_channel_videos(client, channel_name.strip())
                 resp = await self._get(
                     client,
                     f"liveBroadcasts.list(broadcastStatus={broadcast_status})",
@@ -339,9 +341,6 @@ class YouTubeApiClient:
                 )
                 if resp.status_code == 200:
                     items = resp.json().get("items", [])
-                    if channel_name.strip():
-                        # A configured target channel may belong to another account.
-                        return await self.fetch_channel_videos(client, channel_name.strip())
                     broadcasts = [
                         {
                             "id": item["id"],

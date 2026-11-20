@@ -45,6 +45,8 @@ class EmoteCache:
 
 
 _emote_cache = EmoteCache(max_size=500)
+_tenor_gif_cache: OrderedDict[str, list[ImageTk.PhotoImage] | None] = OrderedDict()
+_TENOR_GIF_CACHE_SIZE = 50
 
 
 def _platform_type(platform: str) -> str:
@@ -98,6 +100,10 @@ class ChatView(ttk.Frame):
         self.max_display_messages = 300
         self._sort_timer_id = None
         self._emote_redraw_timer = None
+        self._tenor_image_instances: dict[str, str] = {}
+        self._tenor_image_serial = 0
+        self._tenor_animation_timer = None
+        self._reaction_updates = {}
 
         self._build_ui()
         self._refresh_chat_targets()
@@ -108,6 +114,7 @@ class ChatView(ttk.Frame):
         self.app_core.event_bus.subscribe("chat.message_deleted", self._on_chat_message_deleted)
         self.app_core.event_bus.subscribe("chat.user_banned", self._on_chat_user_banned)
         self.app_core.event_bus.subscribe("chat.message_id_updated", self._on_chat_message_id_updated)
+        self.app_core.event_bus.subscribe("chat.reactions_updated", self._on_reactions_updated)
         self.app_core.event_bus.subscribe("plugins.loaded", self._on_plugins_loaded)
 
     def unsubscribe_events(self):
@@ -115,6 +122,7 @@ class ChatView(ttk.Frame):
         self.app_core.event_bus.unsubscribe("chat.message_deleted", self._on_chat_message_deleted)
         self.app_core.event_bus.unsubscribe("chat.user_banned", self._on_chat_user_banned)
         self.app_core.event_bus.unsubscribe("chat.message_id_updated", self._on_chat_message_id_updated)
+        self.app_core.event_bus.unsubscribe("chat.reactions_updated", self._on_reactions_updated)
         self.app_core.event_bus.unsubscribe("plugins.loaded", self._on_plugins_loaded)
 
     def _on_plugins_loaded(self, data):
@@ -202,6 +210,9 @@ class ChatView(ttk.Frame):
         scrollbar = ttk.Scrollbar(chat_frame, command=self.chat_text.yview)
         self.chat_text.configure(yscrollcommand=scrollbar.set)
 
+        self.reactions_label = ttk.Label(chat_frame, text="", anchor=tk.W)
+        self.reactions_label.pack(fill=tk.X, side=tk.TOP)
+        self.reactions_label.pack_forget()
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         self.chat_text.pack(fill=tk.BOTH, expand=True)
 
@@ -269,6 +280,32 @@ class ChatView(ttk.Frame):
         self.reply_parent_id = None
         self.reply_parent_author = None
         self.reply_platform = None
+
+    def _on_reactions_updated(self, data: dict):
+        platform = str(data.get("platform") or "").lower()
+        reactions = data.get("reactions") or []
+        if not platform:
+            return
+        if reactions:
+            self._reaction_updates[platform] = reactions
+        else:
+            self._reaction_updates.pop(platform, None)
+
+        def update_label():
+            if not self.winfo_exists():
+                return
+            text = "   ".join(
+                f"{name}: " + "  ".join(
+                    f"{item.get('emoji', '')} {item.get('count', 0)}" for item in values
+                )
+                for name, values in self._reaction_updates.items()
+            )
+            if text:
+                self.reactions_label.configure(text=text)
+                self.reactions_label.pack(fill=tk.X, side=tk.TOP, before=self.chat_text)
+            else:
+                self.reactions_label.pack_forget()
+        self.winfo_toplevel().after(0, update_label)
 
     def start_reply(self, platform, author_name, msg_id):
         for label, instance_id in self.chat_target_map.items():
@@ -371,6 +408,8 @@ class ChatView(ttk.Frame):
 
         self.visible_messages.append(msg_obj)
         msg_obj["tag"] = self._append_chat_message_gui(platform, author, text, msg_id, author_id, timestamp, badges)
+        if self.app_core.chat_service.tenor_service.command_id(text):
+            asyncio.create_task(self._resolve_tenor_message(msg_obj))
 
         if len(self.visible_messages) > self.max_display_messages:
             old_msg = self.visible_messages.pop(0)
@@ -423,6 +462,7 @@ class ChatView(ttk.Frame):
         self._redraw_all_messages()
 
     def _redraw_all_messages(self):
+        self._tenor_image_instances.clear()
         self.chat_text.config(state=tk.NORMAL)
         self.chat_text.delete("1.0", tk.END)
 
@@ -444,6 +484,123 @@ class ChatView(ttk.Frame):
             )
 
         self.chat_text.see(tk.END)
+
+    async def _resolve_tenor_message(self, message: dict):
+        try:
+            media = await self.app_core.chat_service.resolve_tenor_message(message["text"])
+            gif_url = (media or {}).get("gif")
+            if not gif_url:
+                return
+            from app.utils.emotes import build_emote_img
+            rendered_text = build_emote_img(gif_url, media.get("alt") or "GIF")
+            self.winfo_toplevel().after(0, self._apply_tenor_message, message, rendered_text)
+        except Exception as exc:
+            logger.warning(f"ChatView: не удалось загрузить GIF Tenor: {exc!r}")
+
+    def _apply_tenor_message(self, message: dict, rendered_text: str):
+        if message not in self.visible_messages:
+            return
+        message["text"] = rendered_text
+        self._schedule_redraw()
+
+    @staticmethod
+    def _process_tenor_gif(img_bytes: bytes) -> list[Image.Image] | None:
+        try:
+            Image.MAX_IMAGE_PIXELS = 4_000_000
+            image = Image.open(io.BytesIO(img_bytes))
+            if image.format not in {"GIF", "WEBP"}:
+                return None
+            frame_count = min(getattr(image, "n_frames", 1), 24)
+            step = max(1, getattr(image, "n_frames", 1) // frame_count)
+            frames = []
+            for frame_index in range(0, getattr(image, "n_frames", 1), step):
+                image.seek(frame_index)
+                frame = image.convert("RGBA")
+                frame.thumbnail((220, 160), Image.Resampling.LANCZOS)
+                frames.append(frame.copy())
+                if len(frames) >= 24:
+                    break
+            return frames or None
+        except Exception:
+            return None
+
+    def _async_load_tenor_gif(self, url: str):
+        if url in _tenor_gif_cache:
+            return
+
+        from app.utils.emotes import is_allowed_emote_url
+        if not is_allowed_emote_url(url):
+            _tenor_gif_cache[url] = None
+            return
+
+        _tenor_gif_cache[url] = None
+        disk_path = _get_emote_disk_path(url)
+
+        async def _download():
+            try:
+                img_bytes = disk_path.read_bytes() if disk_path.exists() else None
+                if img_bytes is None:
+                    from app.utils import http_client
+                    async with http_client.create_client(timeout=10.0) as client:
+                        response = await client.get(url)
+                    if (
+                        response.status_code != 200
+                        or not is_allowed_emote_url(str(response.url))
+                        or len(response.content) > 8 * 1024 * 1024
+                    ):
+                        raise ValueError(f"Некорректный ответ Tenor для GIF (HTTP {response.status_code}).")
+                    img_bytes = response.content
+                    try:
+                        disk_path.write_bytes(img_bytes)
+                    except OSError:
+                        pass
+
+                loop = asyncio.get_running_loop()
+                frames = await loop.run_in_executor(None, self._process_tenor_gif, img_bytes)
+                if frames:
+                    self.winfo_toplevel().after(0, self._store_tenor_gif_frames, url, frames)
+                else:
+                    raise ValueError("Tenor вернул неподдерживаемый формат GIF.")
+            except Exception as exc:
+                _tenor_gif_cache[url] = None
+                logger.debug(f"ChatView: не удалось загрузить GIF Tenor: {exc!r}")
+
+        asyncio.create_task(_download())
+
+    def _store_tenor_gif_frames(self, url: str, frames: list[Image.Image]):
+        try:
+            photos = [ImageTk.PhotoImage(frame) for frame in frames]
+            _tenor_gif_cache[url] = photos
+            _tenor_gif_cache.move_to_end(url)
+            while len(_tenor_gif_cache) > _TENOR_GIF_CACHE_SIZE:
+                _tenor_gif_cache.popitem(last=False)
+            self._schedule_redraw()
+            self._schedule_tenor_animation()
+        except Exception as exc:
+            logger.debug(f"ChatView: ошибка создания GIF Tenor: {exc!r}")
+
+    def _schedule_tenor_animation(self):
+        if self._tenor_image_instances and self._tenor_animation_timer is None:
+            self._tenor_animation_timer = self.after(100, self._animate_tenor_gifs)
+
+    def _animate_tenor_gifs(self):
+        self._tenor_animation_timer = None
+        if not self._tenor_image_instances:
+            return
+        try:
+            active_names = set(self.chat_text.image_names())
+            for image_name, url in list(self._tenor_image_instances.items()):
+                if image_name not in active_names:
+                    self._tenor_image_instances.pop(image_name, None)
+                    continue
+                frames = _tenor_gif_cache.get(url)
+                if frames:
+                    frame = frames[int(time.monotonic() * 10) % len(frames)]
+                    self.chat_text.image_configure(image_name, image=frame)
+            if self._tenor_image_instances:
+                self._tenor_animation_timer = self.after(100, self._animate_tenor_gifs)
+        except tk.TclError:
+            self._tenor_image_instances.clear()
 
     def _schedule_redraw(self):
         if getattr(self, "_emote_redraw_timer", None) is not None:
@@ -638,7 +795,19 @@ class ChatView(ttk.Frame):
                 img_url = src_match.group(1)
                 alt_text = alt_match.group(1) if alt_match else ":emote:"
 
-                if img_url in _emote_cache and _emote_cache[img_url]:
+                if "media.tenor.com/" in img_url:
+                    tenor_frames = _tenor_gif_cache.get(img_url)
+                    if tenor_frames:
+                        self._tenor_image_serial += 1
+                        image_name = f"tenor_gif_{id(self)}_{self._tenor_image_serial}"
+                        frame = tenor_frames[int(time.monotonic() * 10) % len(tenor_frames)]
+                        self.chat_text.image_create(tk.END, image=frame, name=image_name, align="center")
+                        self._tenor_image_instances[image_name] = img_url
+                        self._schedule_tenor_animation()
+                    else:
+                        self.chat_text.insert(tk.END, f" {alt_text} ", "msg_text")
+                        self._async_load_tenor_gif(img_url)
+                elif img_url in _emote_cache and _emote_cache[img_url]:
                     self.chat_text.image_create(tk.END, image=_emote_cache[img_url], align="center")
                     self.chat_text.insert(tk.END, " ", "msg_text")
                 else:

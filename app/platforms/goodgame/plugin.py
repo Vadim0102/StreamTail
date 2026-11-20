@@ -38,7 +38,7 @@ class GoodGamePlugin(BasePlugin):
 
     @property
     def token(self) -> str:
-        return self.token_data.get("access_token", "")
+        return self.get_credential_secret() or self.token_data.get("access_token", "")
 
     @property
     def channel_slug(self) -> str:
@@ -94,6 +94,8 @@ class GoodGamePlugin(BasePlugin):
         return ""
 
     async def _ensure_token_valid(self) -> bool:
+        if self.get_credential_secret():
+            return True
         if is_token_valid("goodgame"):
             return True
 
@@ -103,8 +105,8 @@ class GoodGamePlugin(BasePlugin):
 
             tdata = self.token_data
             r_token = tdata.get("refresh_token")
-            c_id = tdata.get("client_id") or self.config.get("client_id", "")
-            c_sec = tdata.get("client_secret") or self.config.get("client_secret", "")
+            c_id = tdata.get("client_id") or self.get_credential_value("client_id") or self.config.get("client_id", "")
+            c_sec = tdata.get("client_secret") or self.get_credential_value("client_secret") or self.config.get("client_secret", "")
 
             if r_token and c_id and c_sec:
                 from app.auth import goodgame_auth

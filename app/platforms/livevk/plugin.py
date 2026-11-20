@@ -48,7 +48,7 @@ class LiveVKPlugin(BasePlugin):
 
     @property
     def token(self):
-        config_token = self.config.get("token", "").strip()
+        config_token = self.raw_token_config
         if not config_token:
             return self.token_data.get("access_token") or ""
 
@@ -71,11 +71,19 @@ class LiveVKPlugin(BasePlugin):
 
     @property
     def raw_token_config(self) -> str:
-        return self.config.get("token", "").strip() or self.token_data.get("access_token", "")
+        return (
+            self.get_credential_secret()
+            or self.config.get("token", "").strip()
+            or self.token_data.get("access_token", "")
+        )
+
+    @property
+    def raw_chat_token_config(self) -> str:
+        return self.get_credential_secret(chat=True) or self.raw_token_config
 
     @property
     def client_id(self):
-        config_token = self.config.get("token", "").strip()
+        config_token = self.raw_token_config
 
         if token_parser.is_cookie_format(config_token):
             cleaned_cookies = token_parser.parse_any_cookie_format(config_token)
@@ -88,7 +96,10 @@ class LiveVKPlugin(BasePlugin):
         if parsed_cid:
             return parsed_cid
 
-        config_cid = self.config.get("client_id", "").strip()
+        config_cid = (
+            self.get_credential_value("client_id")
+            or self.config.get("client_id", "")
+        ).strip()
         if config_cid:
             return config_cid
 
@@ -136,6 +147,39 @@ class LiveVKPlugin(BasePlugin):
             hdrs["X-From-Id"] = _clean_header_value(active_client_id)
 
         return hdrs
+
+    @property
+    def chat_headers(self):
+        raw_cfg = self.raw_chat_token_config
+        headers = dict(self.headers)
+        if raw_cfg != self.raw_token_config:
+            active_token = self._parse_access_token(raw_cfg)
+            if active_token:
+                headers["Authorization"] = f"Bearer {_clean_header_value(active_token)}"
+            else:
+                headers.pop("Authorization", None)
+            if token_parser.is_cookie_format(raw_cfg):
+                cookies = token_parser.parse_any_cookie_format(raw_cfg)
+                headers["Cookie"] = _clean_header_value(cookies)
+                client_id = token_parser.extract_cookie(cookies, "_clientId") or \
+                    token_parser.extract_cookie(cookies, "clientId")
+                if client_id:
+                    headers["X-From-Id"] = _clean_header_value(client_id)
+        return headers
+
+    @staticmethod
+    def _parse_access_token(config_token: str) -> str:
+        if token_parser.is_cookie_format(config_token):
+            cleaned_cookies = token_parser.parse_any_cookie_format(config_token)
+            auth_cookie = token_parser.extract_cookie(cleaned_cookies, "auth")
+            if auth_cookie:
+                token = token_parser.parse_local_storage(auth_cookie, "accessToken")
+                if token:
+                    return token
+            token = token_parser.extract_cookie(cleaned_cookies, "accessToken")
+            if token:
+                return token
+        return token_parser.parse_local_storage(config_token, "accessToken") or config_token
 
     async def _auto_fetch_user_profile(self) -> str:
         if self._cached_owner_id:

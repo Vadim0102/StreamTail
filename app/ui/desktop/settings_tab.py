@@ -134,6 +134,11 @@ class SettingsTab(ttk.Frame):
         self.sub_auth, self.canvas_auth = self._create_scrollable_subtab(self.sub_notebook, " 🔑 Авторизация ")
         self._build_auth_settings(self.sub_auth)
 
+        self.sub_credentials, self.canvas_credentials = self._create_scrollable_subtab(
+            self.sub_notebook, " 🔐 Credentials "
+        )
+        self._build_credentials_settings(self.sub_credentials)
+
         self.sub_platforms, self.canvas_platforms = self._create_scrollable_subtab(self.sub_notebook, " 🌐 Платформы ")
         self._build_platforms_settings(self.sub_platforms)
 
@@ -396,6 +401,10 @@ class SettingsTab(ttk.Frame):
             self.overlay_command_prefixes_var.set(
                 overlay_cfg.get("command_prefixes", tts_cfg.get("command_prefixes", "!./?$#"))
             )
+        if hasattr(self, "foxviewer_gifs_var"):
+            self.foxviewer_gifs_var.set(
+                (config.get("chat_features", {}) or {}).get("foxviewer_gifs", True)
+            )
         if hasattr(self, "remote_overlay_url_var"):
             default_remote = "https://pub.cmdev.pw/StreamTail/overlay.html"
             self.remote_overlay_url_var.set(str(app_cfg.get("remote_overlay_url") or default_remote))
@@ -424,12 +433,22 @@ class SettingsTab(ttk.Frame):
 
         platforms_cfg = config.get("platforms", {})
         self.platform_draft = copy.deepcopy(platforms_cfg)
+        self.credential_draft = copy.deepcopy(config.get("credentials", []))
+        self._refresh_credentials_tree()
         self._render_platform_instances()
         for p_name, vars_dict in self.platform_entries.items():
             p_cfg = platforms_cfg.get(p_name, {})
             if p_cfg:
                 vars_dict["enabled"].set(p_cfg.get("enabled", True))
                 for k, v in vars_dict.items():
+                    if k in ("credential_id", "chat_credential_id"):
+                        option_ids = self.credential_option_ids.get((p_name, k), {})
+                        selected_id = str(p_cfg.get(k, "") or "")
+                        v.set(next(
+                            (label for label, credential_id in option_ids.items() if credential_id == selected_id),
+                            "По умолчанию (первый подходящий)",
+                        ))
+                        continue
                     if k != "enabled":
                         if k == "proxy_mode":
                             v.set(PROXY_MODE_LABELS[_proxy_mode(p_cfg.get("proxy_url", ""))])
@@ -558,6 +577,12 @@ class SettingsTab(ttk.Frame):
 
         self.platform_entries = {}
         self.platform_draft = copy.deepcopy(self.app_core.config.get("platforms", {}))
+        self.credential_draft = copy.deepcopy(self.app_core.config.get("credentials", []))
+        ttk.Label(
+            parent,
+            text="Наборы cookies/API credentials управляются во вкладке «Credentials».",
+            foreground="#6c7086",
+        ).pack(anchor="w", pady=(4, 6))
         ttk.Label(
             parent,
             text="Для подключения выберите системный/глобальный режим, прямое подключение или свой прокси.",
@@ -582,6 +607,179 @@ class SettingsTab(ttk.Frame):
         ttk.Button(add_row, text="➕ Добавить", command=self._add_platform_instance).pack(side="left")
         self.platform_instances_frame = ttk.Frame(parent)
         self.platform_instances_frame.pack(fill="x", pady=4)
+        self._render_platform_instances()
+
+    def _build_credentials_settings(self, parent):
+        self.credential_draft = copy.deepcopy(self.app_core.config.get("credentials", []))
+        credentials_frame = ttk.LabelFrame(parent, text=" Cookies и API credentials ", padding=8)
+        credentials_frame.pack(fill="x", pady=(6, 8))
+        ttk.Label(
+            credentials_frame,
+            text="В записи можно хранить API access token/cookies и OAuth Client ID/Secret. Выберите её для API во вкладке «Платформы»; для чата можно выбрать отдельную. Секреты хранятся локально в зашифрованном профиле.",
+        ).pack(anchor="w")
+        self.credentials_tree = ttk.Treeview(
+            credentials_frame,
+            columns=("platform", "name"),
+            show="headings",
+            height=3,
+        )
+        self.credentials_tree.heading("platform", text="Платформа")
+        self.credentials_tree.heading("name", text="Название")
+        self.credentials_tree.column("platform", width=120, stretch=False)
+        self.credentials_tree.column("name", width=280)
+        self.credentials_tree.pack(fill="x", pady=4)
+        credential_buttons = ttk.Frame(credentials_frame)
+        credential_buttons.pack(anchor="e")
+        ttk.Button(
+            credential_buttons,
+            text="Добавить",
+            command=self._edit_credential,
+        ).pack(side="left", padx=2)
+        ttk.Button(
+            credential_buttons,
+            text="Изменить",
+            command=lambda: self._edit_credential(edit=True),
+        ).pack(side="left", padx=2)
+        ttk.Button(
+            credential_buttons,
+            text="Удалить",
+            command=self._delete_credential,
+        ).pack(side="left", padx=2)
+        self._refresh_credentials_tree()
+
+    def _refresh_credentials_tree(self):
+        if not hasattr(self, "credentials_tree"):
+            return
+        children = self.credentials_tree.get_children()
+        if children:
+            self.credentials_tree.delete(*children)
+        for item in self.credential_draft:
+            if isinstance(item, dict):
+                self.credentials_tree.insert(
+                    "",
+                    "end",
+                    iid=str(item.get("id", "")),
+                    values=(str(item.get("platform", "")).upper(), item.get("name", "")),
+                )
+
+    def _edit_credential(self, edit=False):
+        if not self._capture_platform_entries():
+            return
+        selected_id = ""
+        if edit:
+            selection = self.credentials_tree.selection()
+            if not selection:
+                messagebox.showinfo("Credentials", "Выберите набор для изменения.")
+                return
+            selected_id = selection[0]
+        existing = next(
+            (item for item in self.credential_draft if str(item.get("id", "")) == selected_id),
+            {},
+        )
+        dialog = tk.Toplevel(self)
+        dialog.title("Изменить credentials" if edit else "Добавить credentials")
+        dialog.transient(self.winfo_toplevel())
+        dialog.grab_set()
+        dialog.resizable(False, False)
+
+        name_var = tk.StringVar(master=dialog, value=str(existing.get("name", "")))
+        platform_var = tk.StringVar(master=dialog, value=str(existing.get("platform", "twitch")))
+        secret_var = tk.StringVar(master=dialog, value=str(existing.get("secret", "")))
+        client_id_var = tk.StringVar(master=dialog, value=str(existing.get("client_id", "")))
+        client_secret_var = tk.StringVar(master=dialog, value=str(existing.get("client_secret", "")))
+        ttk.Label(dialog, text="Название:").grid(row=0, column=0, sticky="w", padx=10, pady=5)
+        ttk.Entry(dialog, textvariable=name_var, width=48).grid(row=0, column=1, padx=10, pady=5)
+        ttk.Label(dialog, text="Платформа:").grid(row=1, column=0, sticky="w", padx=10, pady=5)
+        ttk.Combobox(
+            dialog,
+            textvariable=platform_var,
+            values=("twitch", "youtube", "kick", "livevk", "goodgame", "rutube"),
+            state="readonly",
+            width=45,
+        ).grid(row=1, column=1, padx=10, pady=5)
+        ttk.Label(dialog, text="API access token / cookies:").grid(
+            row=2, column=0, sticky="w", padx=10, pady=5
+        )
+        secret_entry = ttk.Entry(dialog, textvariable=secret_var, width=48, show="•")
+        secret_entry.grid(row=2, column=1, padx=10, pady=5)
+        reveal_var = tk.BooleanVar(master=dialog, value=False)
+        ttk.Checkbutton(
+            dialog,
+            text="Показать",
+            variable=reveal_var,
+            command=lambda: secret_entry.configure(show="" if reveal_var.get() else "•"),
+        ).grid(row=3, column=1, sticky="w", padx=10)
+        ttk.Label(dialog, text="OAuth Client ID:").grid(row=4, column=0, sticky="w", padx=10, pady=5)
+        ttk.Entry(dialog, textvariable=client_id_var, width=48).grid(row=4, column=1, padx=10, pady=5)
+        ttk.Label(dialog, text="OAuth Client Secret:").grid(row=5, column=0, sticky="w", padx=10, pady=5)
+        client_secret_entry = ttk.Entry(dialog, textvariable=client_secret_var, width=48, show="•")
+        client_secret_entry.grid(row=5, column=1, padx=10, pady=5)
+        ttk.Checkbutton(
+            dialog,
+            text="Показать OAuth secret",
+            command=lambda: client_secret_entry.configure(
+                show="" if client_secret_entry.cget("show") else "•"
+            ),
+        ).grid(row=6, column=1, sticky="w", padx=10)
+
+        def save_credential():
+            name = name_var.get().strip()
+            platform = platform_var.get().strip().lower()
+            secret = secret_var.get().strip()
+            client_id = client_id_var.get().strip()
+            client_secret = client_secret_var.get().strip()
+            if (
+                not name
+                or not (secret or client_id)
+                or bool(client_id) != bool(client_secret)
+                or platform not in ("twitch", "youtube", "kick", "livevk", "goodgame", "rutube")
+            ):
+                messagebox.showerror(
+                    "Credentials",
+                    "Укажите название и платформу, а также API-токен/cookies или заполните оба поля OAuth.",
+                    parent=dialog,
+                )
+                return
+            credential_id = selected_id or secrets.token_hex(8)
+            updated = {
+                "id": credential_id,
+                "name": name,
+                "platform": platform,
+                "secret": secret,
+                "client_id": client_id,
+                "client_secret": client_secret,
+            }
+            if selected_id:
+                self.credential_draft = [
+                    updated if str(item.get("id", "")) == selected_id else item
+                    for item in self.credential_draft
+                ]
+            else:
+                self.credential_draft.append(updated)
+            self._refresh_credentials_tree()
+            self._render_platform_instances()
+            dialog.destroy()
+
+        buttons = ttk.Frame(dialog)
+        buttons.grid(row=7, column=0, columnspan=2, sticky="e", padx=10, pady=10)
+        ttk.Button(buttons, text="Сохранить", command=save_credential).pack(side="left", padx=3)
+        ttk.Button(buttons, text="Отмена", command=dialog.destroy).pack(side="left", padx=3)
+
+    def _delete_credential(self):
+        if not self._capture_platform_entries():
+            return
+        selection = self.credentials_tree.selection()
+        if not selection:
+            messagebox.showinfo("Credentials", "Выберите набор для удаления.")
+            return
+        credential_id = selection[0]
+        if not messagebox.askyesno("Удалить credentials", "Удалить выбранный набор?"):
+            return
+        self.credential_draft = [
+            item for item in self.credential_draft
+            if str(item.get("id", "")) != credential_id
+        ]
+        self._refresh_credentials_tree()
         self._render_platform_instances()
 
     def _remove_platform_instance(self, instance_id: str) -> None:
@@ -677,6 +875,10 @@ class SettingsTab(ttk.Frame):
         for instance_id, vars_dict in self.platform_entries.items():
             platform_cfg = self.platform_draft.setdefault(instance_id, {})
             for key, var in vars_dict.items():
+                if key in ("credential_id", "chat_credential_id"):
+                    option_ids = self.credential_option_ids.get((instance_id, key), {})
+                    platform_cfg[key] = option_ids.get(var.get(), "")
+                    continue
                 if key == "proxy_mode":
                     continue
                 if key == "proxy_url":
@@ -715,6 +917,7 @@ class SettingsTab(ttk.Frame):
         for child in self.platform_instances_frame.winfo_children():
             child.destroy()
         self.platform_entries = {}
+        self.credential_option_ids = {}
 
         field_labels = {
             "twitch": [("channel", "Имя канала:")],
@@ -836,6 +1039,43 @@ class SettingsTab(ttk.Frame):
                 )
                 self.platform_entries[instance_id][key] = var
                 row += 1
+            if platform_type in ("twitch", "youtube", "kick", "livevk", "goodgame", "rutube"):
+                matching_credentials = [
+                    item for item in self.credential_draft
+                    if isinstance(item, dict)
+                    and str(item.get("platform", "")).lower() == platform_type
+                ]
+                default_label = "По умолчанию (первый подходящий)"
+                labels = [default_label]
+                option_ids = {default_label: ""}
+                selected_labels = {}
+                for item in matching_credentials:
+                    credential_id = str(item.get("id", ""))
+                    option_label = f"{item.get('name') or credential_id} ({credential_id})"
+                    labels.append(option_label)
+                    option_ids[option_label] = credential_id
+                    selected_labels[credential_id] = option_label
+                self.credential_option_ids[(instance_id, "credential_id")] = option_ids
+                self.credential_option_ids[(instance_id, "chat_credential_id")] = option_ids
+                for key, label_text in (
+                    ("credential_id", "Credentials платформы:"),
+                    ("chat_credential_id", "Credentials чата:"),
+                ):
+                    ttk.Label(p_frame, text=label_text).grid(
+                        row=row, column=0, sticky="w", pady=2
+                    )
+                    selected_id = str(plat_cfg.get(key, "") or "")
+                    selected_label = selected_labels.get(selected_id, default_label)
+                    var = tk.StringVar(master=self, value=selected_label)
+                    ttk.Combobox(
+                        p_frame,
+                        textvariable=var,
+                        values=labels,
+                        state="readonly",
+                        width=42,
+                    ).grid(row=row, column=1, columnspan=2, sticky="ew", padx=5, pady=2)
+                    self.platform_entries[instance_id][key] = var
+                    row += 1
             p_frame.columnconfigure(1, weight=1)
             p_frame.columnconfigure(2, weight=2)
 
@@ -1477,7 +1717,7 @@ class SettingsTab(ttk.Frame):
 
         ttk.Label(
             overlay_frame,
-            text="Публичные страницы OBS. Для размещения на pub.cmdev.pw скопируйте overlay.html, overlay.css, overlay.js, dock.html, dock.css и dock.js из app/ui/web/static. Для подключения к чату StreamTail должен быть запущен:",
+            text="Публичные страницы OBS. Для размещения на pub.cmdev.pw скопируйте файлы из app/ui/web/static/public. Локальные страницы /chat и /dock всегда используют актуальные файлы приложения. Для подключения к чату StreamTail должен быть запущен:",
             font=("Segoe UI", 9, "bold")
         ).pack(anchor="w", pady=(0, 8))
 
@@ -1674,6 +1914,24 @@ class SettingsTab(ttk.Frame):
             command=self._copy_overlay_filter_to_tts,
         ).pack(side="left", padx=6)
 
+        features_frame = ttk.LabelFrame(parent, text=" Функции чата ", padding=12)
+        features_frame.pack(fill="x", pady=5)
+        chat_features = self.app_core.config.get("chat_features", {}) or {}
+        self.foxviewer_gifs_var = tk.BooleanVar(
+            master=self,
+            value=chat_features.get("foxviewer_gifs", True),
+        )
+        ttk.Checkbutton(
+            features_frame,
+            text="GIF и стикеры Tenor через /tenor <ID>",
+            variable=self.foxviewer_gifs_var,
+        ).pack(anchor="w", pady=2)
+        ttk.Label(
+            features_frame,
+            text="StreamTail показывает GIF в мультичате, OBS Dock и оверлее без расширений.",
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(2, 0))
+
         # ── Информационный блок о возможностях чата ──
         frame = ttk.LabelFrame(parent, text=" Возможности Мультичата ", padding=15)
         frame.pack(fill="x", pady=5)
@@ -1797,6 +2055,7 @@ class SettingsTab(ttk.Frame):
             old_config = self.app_core.config
             new_config = dict(old_config)
             new_config["platforms"] = copy.deepcopy(old_config.get("platforms", {}))
+            new_config["credentials"] = copy.deepcopy(self.credential_draft)
             new_config["app"]["check_interval"] = check_interval
             selected_proxy_mode = next(
                 (mode for mode, label in PROXY_MODE_LABELS.items() if self.proxy_mode_var.get() == label),
@@ -1821,6 +2080,11 @@ class SettingsTab(ttk.Frame):
                     **old_config.get("overlay", {}),
                     "hide_commands": self.overlay_hide_commands_var.get(),
                     "command_prefixes": self.overlay_command_prefixes_var.get().strip() or "!./?$#",
+                }
+            if hasattr(self, "foxviewer_gifs_var"):
+                new_config["chat_features"] = {
+                    **old_config.get("chat_features", {}),
+                    "foxviewer_gifs": self.foxviewer_gifs_var.get(),
                 }
 
             if hasattr(self, "ds_webhook_var"):
@@ -1864,6 +2128,10 @@ class SettingsTab(ttk.Frame):
 
                 for key, var in vars_dict.items():
                     if key != "enabled":
+                        if key in ("credential_id", "chat_credential_id"):
+                            option_ids = self.credential_option_ids.get((plat_name, key), {})
+                            plat_cfg[key] = option_ids.get(var.get(), "")
+                            continue
                         if key == "proxy_mode":
                             continue
                         if key == "proxy_url":
@@ -1949,10 +2217,10 @@ class SettingsTab(ttk.Frame):
             link_keys = {
                 "twitch": ["channel", "proxy_url"],
                 "youtube": ["broadcast_id", "channel", "proxy_url"],
-                "kick": ["channel", "token", "proxy_url"],
+                "kick": ["channel", "token", "proxy_url", "credential_id", "chat_credential_id"],
                 "goodgame": ["channel", "proxy_url"],
-                "livevk": ["owner_id", "token", "proxy_url"],
-                "rutube": ["channel_id", "broadcast_id", "token", "proxy_url"],
+                "livevk": ["owner_id", "token", "proxy_url", "credential_id", "chat_credential_id"],
+                "rutube": ["channel_id", "broadcast_id", "token", "proxy_url", "credential_id", "chat_credential_id"],
                 "custom": [],
             }
 
@@ -1975,6 +2243,13 @@ class SettingsTab(ttk.Frame):
                     if str(old_p_cfg.get(k, "")).strip() != str(new_p_cfg.get(k, "")).strip():
                         changed_platforms.add(p_name)
                         break
+
+            if old_config.get("credentials", []) != new_config["credentials"]:
+                changed_platforms.update(
+                    p_name for p_name, p_cfg in new_config["platforms"].items()
+                    if self._platform_type(p_name) in ("twitch", "youtube", "kick", "livevk", "goodgame", "rutube")
+                    and p_cfg.get("enabled", True)
+                )
 
             profile_manager.save_current_profile_config(new_config)
             self.app_core.update_app_config(new_config)

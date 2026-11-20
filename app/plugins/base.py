@@ -26,6 +26,40 @@ class BasePlugin(ABC):
         from app.utils import http_client
         return http_client.get_proxy_settings(self.instance_id)
 
+    def get_credential_value(self, key: str, chat: bool = False) -> str:
+        """Возвращает значение выбранного credentials-профиля."""
+        from app.core.service_container import container
+
+        app_config = container.get("config") or {}
+        credentials = app_config.get("credentials", [])
+        if not isinstance(credentials, list):
+            return ""
+
+        platform_type = self.instance_id.lower().split("__", 1)[0]
+        matching = [
+            item for item in credentials
+            if isinstance(item, dict)
+            and str(item.get("platform", "")).lower() == platform_type
+            and str(item.get(key, "")).strip()
+        ]
+        if not matching:
+            return ""
+
+        key = "chat_credential_id" if chat else "credential_id"
+        selected_id = str(self.config.get(key, "") or "").strip()
+        if selected_id:
+            selected = next(
+                (item for item in matching if str(item.get("id", "")) == selected_id),
+                None,
+            )
+            return str(selected.get(key, "")).strip() if selected else ""
+
+        return str(matching[0].get(key, "")).strip()
+
+    def get_credential_secret(self, chat: bool = False) -> str:
+        """Возвращает выбранные для платформы или чата cookies/API-токен."""
+        return self.get_credential_value("secret", chat=chat)
+
     def enable(self) -> None:
         self.enabled = True
 

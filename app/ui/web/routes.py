@@ -1,5 +1,7 @@
 import asyncio
+import math
 import re
+import sqlite3
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from fastapi import Request
 from pydantic import BaseModel
@@ -7,8 +9,9 @@ import secrets
 from app.utils import db
 from app.utils.logger import logger
 from app.utils import profile_manager
-from app.auth.token_store import is_token_valid
+from app.auth.token_store import get_token, is_token_valid
 from app.utils.config import save_config
+from app.utils.platform_preview import get_platform_preview_url
 
 
 def _verify_api_token(
@@ -99,6 +102,7 @@ _SECRET_MASK = "********"
 _SECRET_KEYS = {
     "client_secret", "token", "telegram_bot_token", "discord_webhook_url", "password",
     "cookie", "cookies", "session_token", "access_token", "refresh_token", "api_key", "authorization",
+    "secret",
 }
 
 
@@ -134,6 +138,12 @@ def _restore_masked(new, old):
             new[k] = old[k]
         elif isinstance(v, dict):
             _restore_masked(v, old.get(k))
+        elif isinstance(v, list):
+            old_items = old.get(k) if isinstance(old, dict) else None
+            if isinstance(old_items, list):
+                for index, item in enumerate(v):
+                    if index < len(old_items) and isinstance(item, dict):
+                        _restore_masked(item, old_items[index])
     return new
 
 
@@ -183,6 +193,27 @@ class FavoriteRequest(BaseModel):
     game: str
 
 
+class UserCreateRequest(BaseModel):
+    display_name: str
+    role: str = "viewer"
+    color: str = "#89b4fa"
+    platform: str | None = None
+    platform_user_id: str | None = None
+    platform_username: str = ""
+
+
+class UserUpdateRequest(BaseModel):
+    display_name: str | None = None
+    role: str | None = None
+    color: str | None = None
+
+
+class UserIdentityRequest(BaseModel):
+    platform: str
+    platform_user_id: str
+    platform_username: str = ""
+
+
 class PlatformToggleRequest(BaseModel):
     enabled: bool
 
@@ -207,24 +238,141 @@ class StreamEditRequest(BaseModel):
     is_hidden: bool | None = None
 
 
+def _validate_user_fields(display_name: str | None, role: str | None, color: str | None) -> None:
+    if display_name is not None and not display_name.strip():
+        raise HTTPException(status_code=400, detail="Отображаемый ник не может быть пустым.")
+    if display_name is not None and len(display_name.strip()) > 80:
+        raise HTTPException(status_code=400, detail="Отображаемый ник не должен быть длиннее 80 символов.")
+    if role is not None and (not role.strip() or len(role.strip()) > 32):
+        raise HTTPException(status_code=400, detail="Роль должна содержать от 1 до 32 символов.")
+    if color is not None and not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+        raise HTTPException(status_code=400, detail="Цвет должен быть задан в формате #RRGGBB.")
+
+
+def _normalize_user_identity(platform: str, platform_user_id: str) -> tuple[str, str]:
+    normalized_platform = platform.strip().lower().split("__", 1)[0]
+    normalized_id = platform_user_id.strip()
+    if not re.fullmatch(r"[a-z0-9_-]{1,64}", normalized_platform):
+        raise HTTPException(status_code=400, detail="Неверный идентификатор платформы.")
+    if not normalized_id or len(normalized_id) > 160:
+        raise HTTPException(status_code=400, detail="Идентификатор пользователя должен содержать 1–160 символов.")
+    return normalized_platform, normalized_id
+
+
+def _invalidate_user_profile_cache() -> None:
+    from app.ui.web.server import get_core_app
+    core_app = get_core_app()
+    if core_app:
+        core_app._user_profile_cache.clear()
+
+
+@router.get("/api/users")
+async def get_users():
+    return {"users": await asyncio.to_thread(db.db_manager.list_users)}
+
+
+@router.post("/api/users")
+async def create_user(req: UserCreateRequest):
+    _validate_user_fields(req.display_name, req.role, req.color)
+    identity = None
+    if req.platform is not None or req.platform_user_id is not None:
+        if req.platform is None or req.platform_user_id is None:
+            raise HTTPException(status_code=400, detail="Для связки аккаунта укажите платформу и ID пользователя.")
+        identity = _normalize_user_identity(req.platform, req.platform_user_id)
+    display_name = req.display_name.strip()
+    role = req.role.strip()
+    user = await asyncio.to_thread(db.db_manager.create_user, display_name, role, req.color)
+    if identity:
+        platform, platform_user_id = identity
+        try:
+            user = await asyncio.to_thread(
+                db.db_manager.add_user_identity,
+                user["id"],
+                platform,
+                platform_user_id,
+                req.platform_username.strip()[:120],
+            )
+        except sqlite3.IntegrityError:
+            await asyncio.to_thread(db.db_manager.delete_user, user["id"])
+            raise HTTPException(status_code=409, detail="Этот аккаунт уже связан с другим пользователем.")
+    _invalidate_user_profile_cache()
+    return {"user": user}
+
+
+@router.patch("/api/users/{user_id}")
+async def update_user(user_id: str, req: UserUpdateRequest):
+    fields = req.model_dump(exclude_unset=True)
+    if any(value is None for value in fields.values()):
+        raise HTTPException(status_code=400, detail="Поля профиля не могут быть null.")
+    _validate_user_fields(fields.get("display_name"), fields.get("role"), fields.get("color"))
+    fields = {key: value.strip() if key in {"display_name", "role"} else value for key, value in fields.items()}
+    user = await asyncio.to_thread(db.db_manager.update_user, user_id, fields)
+    if not user:
+        raise HTTPException(status_code=404, detail="Пользователь не найден.")
+    _invalidate_user_profile_cache()
+    return {"user": user}
+
+
+@router.delete("/api/users/{user_id}")
+async def delete_user(user_id: str):
+    if not await asyncio.to_thread(db.db_manager.delete_user, user_id):
+        raise HTTPException(status_code=404, detail="Пользователь не найден.")
+    _invalidate_user_profile_cache()
+    return {"success": True}
+
+
+@router.post("/api/users/{user_id}/identities")
+async def add_user_identity(user_id: str, req: UserIdentityRequest):
+    platform, platform_user_id = _normalize_user_identity(req.platform, req.platform_user_id)
+    try:
+        user = await asyncio.to_thread(
+            db.db_manager.add_user_identity,
+            user_id,
+            platform,
+            platform_user_id,
+            req.platform_username.strip()[:120],
+        )
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="Этот аккаунт уже связан с другим пользователем.")
+    if not user:
+        raise HTTPException(status_code=404, detail="Пользователь не найден.")
+    _invalidate_user_profile_cache()
+    return {"user": user}
+
+
+@router.delete("/api/users/{user_id}/identities/{identity_id}")
+async def remove_user_identity(user_id: str, identity_id: int):
+    if not await asyncio.to_thread(db.db_manager.remove_user_identity, user_id, identity_id):
+        raise HTTPException(status_code=404, detail="Связанный аккаунт не найден.")
+    _invalidate_user_profile_cache()
+    return {"user": await asyncio.to_thread(db.db_manager.get_user, user_id)}
+
+
 @router.get("/api/status")
 async def get_status():
     from app.ui.web.server import get_core_app
     core_app = get_core_app()
     if not core_app:
         return {}
-    return {
-        name: dict(core_app.platform_status.get(name, {
+    statuses = {}
+    configured_platforms = core_app.config.get("platforms", {}) or {}
+    for name, platform_config in configured_platforms.items():
+        plugin = core_app.plugin_manager.get(name)
+        enabled = plugin.enabled if plugin else bool((platform_config or {}).get("enabled", True))
+        if not enabled:
+            continue
+        status = dict(core_app.platform_status.get(name, {
             "platform": name,
             "is_live": False,
             "viewers": 0,
             "title": "",
             "game": "",
-            "custom_status": "⏳ ОЖИДАНИЕ",
+            "custom_status": "⏳ ОЖИДАНИЕ" if plugin else "⚠️ ПЛАГИН НЕ ЗАГРУЖЕН",
         }))
-        for name, plugin in core_app.plugin_manager.all().items()
-        if plugin.enabled
-    }
+        if not plugin:
+            status["error"] = "Плагин не загружен; проверьте лог приложения и зависимости."
+        statuses[name] = status
+    return statuses
 
 
 @router.get("/api/platforms")
@@ -236,9 +384,11 @@ async def get_platforms():
         return {"platforms": []}
 
     platforms = []
-    for name, plugin in core_app.plugin_manager.all().items():
+    configured_platforms = core_app.config.get("platforms", {}) or {}
+    for name, platform_config in configured_platforms.items():
+        plugin = core_app.plugin_manager.get(name)
         platform_type = name.lower().split("__", 1)[0]
-        platform_config = core_app.config.get("platforms", {}).get(name, {}) or {}
+        platform_config = platform_config or {}
         broadcast_id = platform_config.get("broadcast_id")
         if platform_type == "youtube":
             broadcast_id = getattr(plugin, "broadcast_id", None) or broadcast_id
@@ -249,24 +399,34 @@ async def get_platforms():
         )
         if not re.fullmatch(r"#[0-9a-fA-F]{6}", configured_color):
             configured_color = ""
+        channel = (
+            (getattr(plugin, "channel_slug", "") if plugin else "")
+            or (getattr(plugin, "owner_id", "") if plugin else "")
+            or platform_config.get("channel_id", "")
+            or platform_config.get("channel", "")
+            or broadcast_id
+            or ""
+        )
+        label = (
+            platform_config.get("display_name")
+            or platform_config.get("name")
+            or (getattr(plugin, "display_name", name) if plugin else name)
+        )
         platforms.append({
             "name": name,
-            "label": (
-                platform_config.get("display_name")
-                or platform_config.get("name")
-                or getattr(plugin, "display_name", name)
-            ),
+            "label": label,
             "color": configured_color,
-            "enabled": plugin.enabled,
-            "channel": (
-                getattr(plugin, "channel_slug", "")
-                or getattr(plugin, "owner_id", "")
-                or platform_config.get("channel_id", "")
-                or platform_config.get("channel", "")
-                or broadcast_id
-                or ""
-            ),
+            "enabled": plugin.enabled if plugin else bool(platform_config.get("enabled", True)),
+            "channel": channel,
             "broadcast_id": broadcast_id,
+            "load_error": not bool(plugin),
+            "preview_url": get_platform_preview_url(
+                platform_type,
+                channel,
+                broadcast_id or "",
+                plugin.enabled if plugin else bool(platform_config.get("enabled", True)),
+                core_app.platform_status.get(name, {}),
+            ),
         })
     return {"platforms": platforms}
 
@@ -276,14 +436,14 @@ async def set_platform_enabled(platform: str, req: PlatformToggleRequest):
     from app.ui.web.server import get_core_app
     core_app = get_core_app()
     plugin = core_app.plugin_manager.get(platform) if core_app else None
-    if not plugin:
+    if not core_app or (not plugin and platform.lower() not in (core_app.config.get("platforms", {}) or {})):
         raise HTTPException(status_code=404, detail=f"Платформа {platform} не найдена")
 
     config = core_app.config.setdefault("platforms", {}).setdefault(platform.lower(), {})
     config["enabled"] = req.enabled
     core_app.update_app_config(core_app.config)
     profile_manager.save_current_profile_config(core_app.config)
-    return {"platform": platform, "enabled": plugin.enabled}
+    return {"platform": platform, "enabled": plugin.enabled if plugin else req.enabled}
 
 
 @router.get("/api/config")
@@ -312,6 +472,73 @@ async def update_config(req: ConfigRequest):
     core_app = get_core_app()
     if not core_app:
         raise HTTPException(status_code=503, detail="StreamTail ядро недоступно")
+    credentials = req.config.get("credentials", [])
+    if not isinstance(credentials, list) or len(credentials) > 100:
+        raise HTTPException(status_code=400, detail="Credentials должны быть списком не более чем из 100 записей.")
+    credential_ids = set()
+    credential_platforms = {}
+    supported_credential_platforms = {
+        "twitch", "youtube", "kick", "livevk", "goodgame", "rutube",
+    }
+    for item in credentials:
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail="Каждая запись credentials должна быть объектом.")
+        credential_id = str(item.get("id") or "").strip()
+        credential_platform = str(item.get("platform") or "").lower().strip()
+        secret = item.get("secret", "")
+        client_id = item.get("client_id", "")
+        client_secret = item.get("client_secret", "")
+        if (
+            not credential_id or len(credential_id) > 128
+            or credential_id in credential_ids
+            or credential_platform not in supported_credential_platforms
+            or not isinstance(secret, str) or len(secret) > 65536
+            or not isinstance(client_id, str) or len(client_id) > 4096
+            or not isinstance(client_secret, str) or len(client_secret) > 65536
+            or bool(client_id.strip()) != bool(client_secret.strip())
+            or not (secret.strip() or client_id.strip())
+        ):
+            raise HTTPException(status_code=400, detail="Некорректная или повторяющаяся запись credentials.")
+        credential_ids.add(credential_id)
+        credential_platforms[credential_id] = credential_platform
+    for platform_name, platform_config in (req.config.get("platforms", {}) or {}).items():
+        if not isinstance(platform_config, dict):
+            continue
+        platform_type = _platform_type(platform_name)
+        for key in ("credential_id", "chat_credential_id"):
+            selected_id = str(platform_config.get(key) or "").strip()
+            if selected_id and credential_platforms.get(selected_id) != platform_type:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{platform_name}.{key} должен ссылаться на credentials той же платформы.",
+                )
+    donations = req.config.get("donations", {})
+    if not isinstance(donations, dict):
+        raise HTTPException(status_code=400, detail="Настройки донатов должны быть объектом.")
+    if "enabled" in donations and not isinstance(donations["enabled"], bool):
+        raise HTTPException(status_code=400, detail="Параметр donations.enabled должен быть boolean.")
+    if "token" in donations and (not isinstance(donations["token"], str) or len(donations["token"]) > 4096):
+        raise HTTPException(status_code=400, detail="API-токен DonationAlerts имеет неверный формат.")
+    if donations.get("enabled") and not (
+        str(donations.get("token") or "").strip()
+        or bool(get_token("donationalerts"))
+        or (str(donations.get("client_id") or "").strip() and str(donations.get("client_secret") or "").strip())
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Для включения DonationAlerts авторизуйте OAuth-приложение или укажите OAuth access token.",
+        )
+    if isinstance(donations.get("minimum_amount", 0), bool):
+        raise HTTPException(status_code=400, detail="Минимальная сумма доната должна быть числом.")
+    try:
+        minimum_donation = float(donations.get("minimum_amount", 0))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Минимальная сумма доната должна быть числом.")
+    if not math.isfinite(minimum_donation) or minimum_donation < 0:
+        raise HTTPException(status_code=400, detail="Минимальная сумма доната должна быть конечным числом не меньше нуля.")
+    for key in ("show_amount", "show_message", "read_message"):
+        if key in donations and not isinstance(donations[key], bool):
+            raise HTTPException(status_code=400, detail=f"Параметр donations.{key} должен быть boolean.")
     if req.ui_preferences is not None:
         from app.utils import theme_manager
         preferences = req.ui_preferences
@@ -334,10 +561,10 @@ async def update_config(req: ConfigRequest):
     restart_keys = {
         "twitch": ("channel", "proxy_url"),
         "youtube": ("broadcast_id", "channel", "proxy_url"),
-        "kick": ("channel", "token", "proxy_url"),
+        "kick": ("channel", "token", "proxy_url", "credential_id", "chat_credential_id"),
         "goodgame": ("channel", "proxy_url"),
-        "livevk": ("owner_id", "token", "proxy_url"),
-        "rutube": ("channel_id", "broadcast_id", "token", "proxy_url"),
+        "livevk": ("owner_id", "token", "proxy_url", "credential_id", "chat_credential_id"),
+        "rutube": ("channel_id", "broadcast_id", "token", "proxy_url", "credential_id", "chat_credential_id"),
     }
     changed_platforms = [
         name for name in set(old_platforms) | set(new_platforms)
@@ -350,6 +577,50 @@ async def update_config(req: ConfigRequest):
             )
         )
     ]
+    old_credentials = {
+        str(item.get("id")): item
+        for item in core_app.config.get("credentials", [])
+        if isinstance(item, dict) and item.get("id")
+    }
+    new_credentials = {str(item["id"]): item for item in credentials}
+    changed_credential_ids = {
+        credential_id
+        for credential_id in set(old_credentials) | set(new_credentials)
+        if old_credentials.get(credential_id) != new_credentials.get(credential_id)
+    }
+
+    def first_credential_id(items: list, platform_type: str) -> str:
+        return next(
+            (
+                str(item.get("id"))
+                for item in items
+                if isinstance(item, dict)
+                and str(item.get("platform", "")).lower() == platform_type
+                and str(item.get("secret", "")).strip()
+            ),
+            "",
+        )
+
+    for name in set(old_platforms) | set(new_platforms):
+        platform_type = _platform_type(name)
+        if platform_type not in supported_credential_platforms:
+            continue
+        old_platform = old_platforms.get(name, {}) or {}
+        new_platform = new_platforms.get(name, {}) or {}
+        if any(
+            (
+                str(old_platform.get(key) or "")
+                or first_credential_id(core_app.config.get("credentials", []), platform_type)
+            ) != (
+                str(new_platform.get(key) or "")
+                or first_credential_id(credentials, platform_type)
+            )
+            or str(old_platform.get(key) or "") in changed_credential_ids
+            or str(new_platform.get(key) or "") in changed_credential_ids
+            for key in ("credential_id", "chat_credential_id")
+        ):
+            if name not in changed_platforms:
+                changed_platforms.append(name)
     core_app.update_app_config(req.config)
     profile_manager.save_current_profile_config(core_app.config)
     if changed_platforms:
@@ -399,27 +670,65 @@ async def delete_profile(name: str):
 
 @router.get("/api/auth/status")
 async def auth_status():
-    return {name: is_token_valid(name) for name in ("twitch", "youtube", "livevk", "goodgame", "kick")}
+    return {
+        name: is_token_valid(name)
+        for name in ("twitch", "youtube", "livevk", "goodgame", "kick", "donationalerts")
+    }
 
 
 @router.post("/api/auth")
 async def start_auth(req: AuthRequest):
     from app.ui.web.server import get_core_app
-    from app.auth import twitch_auth, youtube_auth, vk_auth, goodgame_auth, kick_auth
+    from app.auth import (
+        donationalerts_auth,
+        twitch_auth,
+        youtube_auth,
+        vk_auth,
+        goodgame_auth,
+        kick_auth,
+    )
     core_app = get_core_app()
     platform = req.platform.lower()
     module = {
         "twitch": twitch_auth, "youtube": youtube_auth, "livevk": vk_auth,
-        "goodgame": goodgame_auth, "kick": kick_auth,
+        "goodgame": goodgame_auth, "kick": kick_auth, "donationalerts": donationalerts_auth,
     }.get(platform)
     if not core_app or not module:
         raise HTTPException(status_code=400, detail="OAuth для этой платформы не поддерживается")
-    config = core_app.config.get("platforms", {}).get(platform, {})
-    client_id = config.get("client_id", "")
-    client_secret = config.get("client_secret", "")
+    config = (
+        core_app.config.get("donations", {})
+        if platform == "donationalerts"
+        else core_app.config.get("platforms", {}).get(platform, {})
+    )
+    credentials = core_app.config.get("credentials", [])
+    credential_id = str(config.get("credential_id") or "").strip()
+    credential = next(
+        (
+            item for item in credentials
+            if isinstance(item, dict)
+            and str(item.get("id") or "") == credential_id
+            and str(item.get("platform") or "").lower() == platform
+        ),
+        None,
+    )
+    if not credential or not credential.get("client_id") or not credential.get("client_secret"):
+        credential = next(
+            (
+                item for item in credentials
+                if isinstance(item, dict)
+                and str(item.get("platform") or "").lower() == platform
+                and item.get("client_id")
+                and item.get("client_secret")
+            ),
+            {},
+        )
+    client_id = (credential or {}).get("client_id") or config.get("client_id", "")
+    client_secret = (credential or {}).get("client_secret") or config.get("client_secret", "")
     if not client_id or (platform != "kick" and not client_secret):
         raise HTTPException(status_code=400, detail="Сначала заполните client_id и client_secret в настройках")
     success = await module.authenticate(client_id, client_secret)
+    if success and platform == "donationalerts":
+        await core_app.donation_service.configure(core_app.config.get("donations", {}))
     result = {"success": success}
     if success and platform == "youtube":
         plugin = core_app.plugin_manager.get("youtube")
@@ -558,7 +867,7 @@ async def update_stream(req: StreamUpdate):
 
 
 @router.get("/api/platforms/{platform}/broadcasts")
-async def get_platform_broadcasts(platform: str):
+async def get_platform_broadcasts(platform: str, channel_name: str = ""):
     from app.ui.web.server import get_core_app
     core_app = get_core_app()
     plugin = core_app.plugin_manager.get(platform) if core_app else None
@@ -567,7 +876,12 @@ async def get_platform_broadcasts(platform: str):
     if not hasattr(plugin, "get_broadcasts"):
         raise HTTPException(status_code=400, detail="Платформа не поддерживает список трансляций")
     try:
-        return {"broadcasts": await plugin.get_broadcasts()}
+        platform_type = platform.lower().split("__", 1)[0]
+        if platform_type == "youtube":
+            broadcasts = await plugin.get_broadcasts(channel_name=channel_name.strip())
+        else:
+            broadcasts = await plugin.get_broadcasts()
+        return {"broadcasts": broadcasts}
     except Exception as exc:
         logger.error(f"Не удалось загрузить трансляции {platform}: {exc!r}")
         raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -613,13 +927,13 @@ async def create_platform_stream(platform: str, req: StreamCreateRequest):
     if result.get("success"):
         broadcast_id = result.get("broadcast_id")
         if _platform_type(platform) == "youtube":
-            core_app.config.setdefault("platforms", {}).setdefault(platform.lower(), {})[
+            core_app.config.setdefault("platforms", {}).setdefault(plugin.instance_id, {})[
                 "broadcast_id"
             ] = broadcast_id
             plugin.select_broadcast(broadcast_id)
             await core_app.restart_platform_chat(platform)
         else:
-            core_app.config.setdefault("platforms", {}).setdefault(platform.lower(), {})["broadcast_id"] = broadcast_id
+            core_app.config.setdefault("platforms", {}).setdefault(plugin.instance_id, {})["broadcast_id"] = broadcast_id
             core_app.update_app_config(core_app.config)
         profile_manager.save_current_profile_config(core_app.config)
     return result
@@ -668,13 +982,13 @@ async def select_platform_stream(platform: str, broadcast_id: str):
     if not plugin:
         raise HTTPException(status_code=404, detail="Платформа не найдена")
     if _platform_type(platform) == "youtube":
-        platform_config = core_app.config.setdefault("platforms", {}).setdefault(platform.lower(), {})
+        platform_config = core_app.config.setdefault("platforms", {}).setdefault(plugin.instance_id, {})
         platform_config["broadcast_id"] = broadcast_id
         plugin.select_broadcast(broadcast_id)
         await core_app.restart_platform_chat(platform)
         profile_manager.save_current_profile_config(core_app.config)
     elif _platform_type(platform) == "rutube":
-        core_app.config.setdefault("platforms", {}).setdefault(platform.lower(), {})["broadcast_id"] = broadcast_id
+        core_app.config.setdefault("platforms", {}).setdefault(plugin.instance_id, {})["broadcast_id"] = broadcast_id
         core_app.update_app_config(core_app.config)
         profile_manager.save_current_profile_config(core_app.config)
     else:

@@ -1,28 +1,42 @@
 from pathlib import Path
 from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, FileResponse, RedirectResponse
-from app.utils.logger import logger
+from fastapi.responses import FileResponse, HTMLResponse
 
 router = APIRouter()
 static_dir = Path(__file__).resolve().parent / "static"
 
 
+def _page_response(filename: str, assets: dict[str, str]) -> HTMLResponse:
+    content = (static_dir / filename).read_text(encoding="utf-8")
+    for asset, route in assets.items():
+        version = (static_dir / asset).stat().st_mtime_ns
+        content = content.replace(f"./{asset}", f"{route}?v={version:x}")
+    return HTMLResponse(
+        content=content,
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
+
+
 @router.get("/chat")
 async def get_chat_overlay(request: Request):
-    """Перенаправляет на /static/overlay.html с сохранением всех переданных query-параметров."""
-    try:
-        query_str = str(request.query_params)
-        url = f"/static/overlay.html?{query_str}" if query_str else "/static/overlay.html"
-        return RedirectResponse(url=url)
-    except Exception as e:
-        logger.error(f"Web Overlay: ошибка перенаправления: {e!r}")
-        return HTMLResponse(content="<h3>Ошибка загрузки оверлея</h3>")
+    """Отдаёт оверлей с версионированными JS/CSS, обходя устаревший browser cache."""
+    return _page_response("overlay.html", {
+        "overlay.css": "/overlay.css",
+        "overlay.js": "/overlay.js",
+    })
 
 
 @router.get("/dock")
 async def get_obs_dock():
     """Компактная панель управления для OBS Browser Dock."""
-    return FileResponse(static_dir / "dock.html")
+    return _page_response("dock.html", {
+        "dock.css": "/dock.css",
+        "dock.js": "/dock.js",
+    })
 
 
 @router.get("/dock.css")

@@ -42,7 +42,47 @@ function renderChatText(value) {
         part.startsWith('<img class="chat-emote"') ? part : escapeHtml(part)
     ).join("");
 }
+function renderTenorText(value, media) {
+    const command = /^\/tenor\s+(\d{4,22})$/i.exec(String(value ?? "").trim());
+    const isTenorMedia = rawUrl => {
+        try {
+            const url = new URL(rawUrl);
+            return url.protocol === "https:" && /^media\d*\.tenor\.com$/i.test(url.hostname);
+        } catch {
+            return false;
+        }
+    };
+    if (!command || String(media?.id) !== command[1]) return renderChatText(value);
+    const gif = isTenorMedia(media.gif) ? media.gif : "";
+    const video = isTenorMedia(media.webm) ? media.webm : isTenorMedia(media.mp4) ? media.mp4 : "";
+    if (gif) return `<img class="chat-tenor" src="${escapeHtml(gif)}" alt="${escapeHtml(media.alt || "GIF Tenor")}" loading="lazy" referrerpolicy="no-referrer">`;
+    if (video) return `<video class="chat-tenor" src="${escapeHtml(video)}" autoplay muted loop playsinline aria-label="${escapeHtml(media.alt || "GIF Tenor")}"></video>`;
+    return renderChatText(value);
+}
 let platforms = [];
+const reactionUpdates = new Map();
+function renderReactionUpdate(data) {
+    const platform = String(data.platform || "").toLowerCase();
+    const reactions = Array.isArray(data.reactions) ? data.reactions : [];
+    if (!platform || !reactions.length) reactionUpdates.delete(platform);
+    else reactionUpdates.set(platform, reactions);
+    let bar = $("reaction-bar");
+    if (!bar) {
+        bar = document.createElement("div");
+        bar.id = "reaction-bar";
+        bar.className = "reaction-bar";
+        $("messages").insertAdjacentElement("afterend", bar);
+    }
+    bar.replaceChildren();
+    for (const [platformId, values] of reactionUpdates) {
+        const item = document.createElement("span");
+        item.className = "reaction-platform";
+        item.title = platformId;
+        item.textContent = `${platformId}: ${values.map(reaction => `${reaction.emoji} ${reaction.count}`).join("  ")}`;
+        bar.append(item);
+    }
+    bar.hidden = reactionUpdates.size === 0;
+}
 const platformStyle = {
     twitch: ["#a970ff", "M11.571 4.714h1.715v5.143h-1.715zm4.715 0H18v5.143h-1.714zM6 0L1.714 4.286v15.428h5.143V24l4.286-4.286h3.428L22.286 12V0zm14.571 11.143l-3.428 3.428h-3.429l-3 3v-3H6.857V1.714h13.714z"],
     youtube: ["#ff4d67", "M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.5 12 3.5 12 3.5s-7.5 0-9.4.6A3 3 0 0 0 .5 6.2 31 31 0 0 0 0 12s0 3.9.5 5.8a3 3 0 0 0 2.1 2.1c1.9.6 9.4.6 9.4.6s7.5 0 9.4-.6a3 3 0 0 0 2.1-2.1A31 31 0 0 0 24 12s0-3.9-.5-5.8ZM9.5 15.6V8.4L15.8 12z"],
@@ -65,13 +105,13 @@ async function refresh() {
     try {
         const [status, data] = await Promise.all([request("/api/status"), request("/api/platforms")]);
         platforms = data.platforms || [];
-        $("status-bar").innerHTML = platforms.map(platform => {
+        const enabledPlatforms = platforms.filter(platform => platform.enabled);
+        $("status-bar").innerHTML = enabledPlatforms.map(platform => {
             const item = status[platform.name] || {}, live = Boolean(item.is_live);
             return `<span class="status-chip ${live ? "live" : ""}" title="${escapeHtml(platform.channel || platform.label || platform.name)}">${platformIcon(platform.name, platform.color)} ${live ? "●" : "○"} <span class="viewers">${live ? `👁 ${item.viewers ?? 0}` : ""}</span></span>`;
         }).join("");
         const platformSelect = $("platform");
         const selectedPlatform = platformSelect.value;
-        const enabledPlatforms = platforms.filter(p => p.enabled);
         platformSelect.innerHTML = enabledPlatforms.map(p =>
             `<option value="${escapeHtml(p.name)}">${escapeHtml(p.channel ? `${p.label || p.name} (${p.channel})` : p.label || p.name)}</option>`
         ).join("");
@@ -109,6 +149,10 @@ function connect() {
     const messageElementId = (platform, id) => `chat-${encodeURIComponent(platform)}-${encodeURIComponent(id)}`;
     socket.onmessage = event => {
         const data = JSON.parse(event.data);
+        if (data.action === "reaction_update") {
+            renderReactionUpdate(data);
+            return;
+        }
         if (data.action === "update_id") {
             const message = $(messageElementId(String(data.platform || "").toLowerCase(), data.old_id));
             if (message) {
@@ -134,16 +178,30 @@ function connect() {
         }
         if (!data.id || data.is_history || data.action) return;
         const platformId = String(data.platform || "").toLowerCase();
+        const platformInfo = platforms.find(item => item.name.toLowerCase() === platformId);
+        if (platformInfo && !platformInfo.enabled) return;
         const elementId = messageElementId(platformId, data.id);
         if ($(elementId)) return;
         const platformType = platformId.split("__", 1)[0];
         const target = platforms.find(item => item.name.toLowerCase() === platformId)?.channel || "";
         const platform = escapeHtml(platformId), id = escapeHtml(data.id), userId = escapeHtml(data.author?.id || data.author?.name || "");
-        const platformInfo = platforms.find(item => item.name.toLowerCase() === platformId);
         const style = platformStyle[platformType] || [platformInfo?.color || "#89b4fa"];
+        const badges = Array.isArray(data.author?.badges) ? data.author.badges.map(badge => {
+            const name = typeof badge === "string" ? badge : badge?.name || badge?.title || "";
+            const normalized = name.toLowerCase();
+            const glyph = normalized.includes("owner") || normalized.includes("broadcaster")
+                ? "♛" : normalized.includes("mod") ? "◆" : normalized.includes("sub") ? "★"
+                    : normalized.includes("bot") ? "⚙" : "•";
+            return `<span class="user-badge" title="${escapeHtml(name)}">${glyph}</span>`;
+        }).join("") : "";
+        const profileRole = String(data.author?.profile_role || "");
+        const roleBadge = profileRole && profileRole.toLowerCase() !== "viewer"
+            ? `<span class="profile-role" title="Роль">${escapeHtml(profileRole)}</span>` : "";
         const line = document.createElement("div"); line.id = elementId; line.className = "message"; line.style.setProperty("--brand", style[0]);
         line.dataset.platform = platformId; line.dataset.author = String(data.author?.name || "").toLowerCase();
-        line.innerHTML = `<span class="message-platform" title="${escapeHtml(platformInfo?.label || platformType)}">${platformIcon(platformType, style[0])}${target ? `<span>${escapeHtml(target)}</span>` : ""}</span><span class="message-copy"><b style="color:${style[0]}">${escapeHtml(data.author?.name || "Аноним")}</b>: ${renderChatText(data.text || "")}</span><span class="moderation"><button data-a="delete" data-p="${platform}" data-i="${id}">×</button><button data-a="timeout" data-p="${platform}" data-i="${userId}">T</button><button data-a="ban" data-p="${platform}" data-i="${userId}">B</button></span>`;
+        line.innerHTML = `<span class="message-platform" title="${escapeHtml(platformInfo?.label || platformType)}">${platformIcon(platformType, style[0])}${target ? `<span>${escapeHtml(target)}</span>` : ""}</span><span class="message-copy"><b>${escapeHtml(data.author?.name || "Аноним")}</b>${badges}${roleBadge}: ${renderTenorText(data.text || "", data.tenor_media)}</span><span class="moderation"><button data-a="delete" data-p="${platform}" data-i="${id}" title="Удалить">×</button><button data-a="timeout" data-p="${platform}" data-i="${userId}" title="Таймаут">T</button><button data-a="ban" data-p="${platform}" data-i="${userId}" title="Бан">B</button></span>`;
+        const userColor = /^#[0-9a-f]{6}$/i.test(data.user_color || "") ? data.user_color : style[0];
+        line.querySelector(".message-copy b").style.color = userColor;
         $("messages").appendChild(line); $("messages").scrollTop = $("messages").scrollHeight;
         line.querySelectorAll("[data-a]").forEach(button => button.onclick = () => socket.send(JSON.stringify({ action: button.dataset.a, platform: button.dataset.p, ...(button.dataset.a === "delete" ? { msg_id: button.dataset.i } : { user_id: button.dataset.i, duration: 600 }) })));
     };

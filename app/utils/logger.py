@@ -17,6 +17,8 @@ NOISY_LOGGERS = [
     "hpack",
     "charset_normalizer",
     "pytchat",
+    "aiohttp",
+    "edge_tts",
 ]
 
 # Очищаем дефолтные обработчики Loguru
@@ -29,6 +31,14 @@ class InterceptHandler(logging.Handler):
         # Игнорируем технический трассировочный спам сторонних библиотек ниже уровня WARNING
         if any(record.name.startswith(noisy) for noisy in NOISY_LOGGERS):
             if record.levelno < logging.WARNING:
+                return
+        if record.exc_info and type(record.exc_info[1]).__name__ in {
+            "ClientConnectorError", "ServerTimeoutError", "ClientOSError",
+            "ServerDisconnectedError",
+        }:
+            # Сетевые сбои Edge TTS обрабатываются сервисом и логируются коротким
+            # сообщением; traceback aiohttp/asyncio только засоряет лог.
+            if any(record.name.startswith(noisy) for noisy in ("aiohttp", "edge_tts", "asyncio")):
                 return
 
         try:

@@ -61,7 +61,10 @@ def _is_transient_tts_error(error: Exception) -> bool:
     message = str(error)
     return (
         "NoAudioReceived" in type(error).__name__
-        or "ClientConnectorError" in str(type(error))
+        or type(error).__name__ in {
+            "ClientConnectorError", "ServerTimeoutError", "ClientOSError",
+            "ServerDisconnectedError",
+        }
         or isinstance(error, (asyncio.TimeoutError, ConnectionError))
         or "ConnectionResetError" in message
         or "Cannot connect" in message
@@ -165,6 +168,8 @@ class TTSService:
             return
 
         if not self.config.get("enabled", False) or not self.running:
+            return
+        if data.get("donation") and not getattr(self, "donations_config", {}).get("read_message", True):
             return
 
         # Игнорируем историю. Для защиты от clock drift порог старых сообщений расширен до 30 сек
@@ -370,7 +375,7 @@ class TTSService:
                         proxy=proxy_url
                     )
                     try:
-                        await communicate.save(tmp_path)
+                        await asyncio.wait_for(communicate.save(tmp_path), timeout=30)
                         break
                     except Exception as error:
                         if not _is_transient_tts_error(error) or attempt == 2:

@@ -1,6 +1,7 @@
 import asyncio
 import re
 import time
+from collections import OrderedDict
 from typing import Any
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
@@ -9,6 +10,7 @@ from app.core.plugin_manager import PluginManager
 from app.core.scheduler import Scheduler
 from app.core.service_container import container
 from app.services.chat_service import ChatService
+from app.services.donation_service import DonationAlertsService
 from app.services.game_service import GameService
 from app.services.notification_service import NotificationService
 from app.services.stream_service import StreamService
@@ -18,6 +20,7 @@ from app.utils.config import load_config, save_config
 from app.utils.text_utils import is_chat_command
 from app.utils.http_client import close_shared_client
 from app.utils.logger import logger
+from app.utils import db
 
 
 class StreamTailApp:
@@ -26,6 +29,7 @@ class StreamTailApp:
         # Сильные ссылки на фоновые задачи: event loop хранит их слабо, и GC мог убить задачу на await
         self._background_tasks: set[asyncio.Task] = set()
         self.start_time_ms = int(time.time() * 1000)
+        self._web_enabled = False
 
         self.config = load_config()
         self.event_bus = EventBus()
@@ -35,7 +39,10 @@ class StreamTailApp:
         self.game_service = GameService(self.config, self.plugin_manager)
         self.notification_service = NotificationService(self.event_bus)
         self.tts_service = TTSService(self.config, self.event_bus)
-        self.chat_service = ChatService(self.plugin_manager, self.event_bus)
+        self.chat_service = ChatService(self.plugin_manager, self.event_bus, self.config)
+        self.donation_service = DonationAlertsService(self.event_bus)
+        self.tts_service.donations_config = self.config.get("donations", {})
+        self._user_profile_cache: OrderedDict[tuple[str, str], dict[str, Any] | None] = OrderedDict()
         self.platform_status: dict[str, dict[str, Any]] = {}
         self.gui: Any | None = None
 
@@ -58,6 +65,7 @@ class StreamTailApp:
         container.register("chat", self.chat_service)
 
     async def start_background(self, start_web: bool = True) -> None:
+        self._web_enabled = start_web
         logger.info("Инициализация сервисов и загрузка плагинов...")
 
         if start_web:
@@ -70,6 +78,7 @@ class StreamTailApp:
         self.tts_service.start()
 
         self._setup_event_subscriptions()
+        await self.donation_service.configure(self.config.get("donations", {}))
 
         for plugin in self.plugin_manager.all().values():
             if plugin.enabled and hasattr(plugin, "start_chat_listener"):
@@ -134,7 +143,7 @@ class StreamTailApp:
 
         self.event_bus.subscribe(
             EventType.CHAT_MESSAGE_RECEIVED,
-            lambda d: self._broadcast_chat_message(d) if _should_send_to_overlay(d) else None,
+            lambda d: self._spawn(self._broadcast_chat_message(d)) if _should_send_to_overlay(d) else None,
         )
         self.event_bus.subscribe(
             EventType.CHAT_MESSAGE_ID_UPDATED,
@@ -167,13 +176,23 @@ class StreamTailApp:
                 })
             ),
         )
+        self.event_bus.subscribe(
+            EventType.CHAT_REACTIONS_UPDATED,
+            lambda d: self._spawn(broadcast_chat_message_to_web({
+                "action": "reaction_update",
+                "platform": d.get("platform", ""),
+                "reactions": d.get("reactions", []),
+            })) if self._web_enabled else None,
+        )
 
     def _cache_platform_status(self, data: dict[str, Any]) -> None:
         platform = data.get("platform")
         if platform:
             self.platform_status[platform] = dict(data)
 
-    def _broadcast_chat_message(self, data: dict[str, Any]) -> None:
+    async def _broadcast_chat_message(self, data: dict[str, Any]) -> None:
+        if not self._web_enabled:
+            return
         platform = str(data.get("platform", "")).lower()
         plugin = self.plugin_manager.get(platform)
         platform_config = self.config.get("platforms", {}).get(platform, {}) or {}
@@ -182,7 +201,14 @@ class StreamTailApp:
             "command_prefixes",
             self.config.get("tts", {}).get("command_prefixes", "!./?$#"),
         )
-        is_command = is_chat_command(str(data.get("text", "")), command_prefixes)
+        message_text = str(data.get("text", ""))
+        is_command = is_chat_command(message_text, command_prefixes)
+        is_tenor_command = self.chat_service.tenor_service.command_id(message_text) is not None
+        tenor_media = None
+        try:
+            tenor_media = await self.chat_service.resolve_tenor_message(message_text)
+        except Exception as exc:
+            logger.warning(f"Не удалось разрешить GIF Tenor для веб-чата: {exc!r}")
         channel = ""
         if plugin:
             channel = (
@@ -197,8 +223,34 @@ class StreamTailApp:
             **data,
             "channel": str(channel or "").strip(),
             "channel_label": str(platform_config.get("display_name") or "").strip(),
-            "hide_from_overlay": bool(overlay_config.get("hide_commands", False) and is_command),
+            "hide_from_overlay": bool(
+                overlay_config.get("hide_commands", False) and is_command and not is_tenor_command
+            ),
         }
+        if tenor_media:
+            payload["tenor_media"] = tenor_media
+        author = dict(payload.get("author") or {})
+        author_id = str(author.get("id") or "")
+        if author_id:
+            identity_platform = "donationalerts" if platform == "donationalerts" else platform.split("__", 1)[0]
+            identity_key = (identity_platform, author_id)
+            if identity_key in self._user_profile_cache:
+                user_profile = self._user_profile_cache[identity_key]
+                self._user_profile_cache.move_to_end(identity_key)
+            else:
+                user_profile = await asyncio.to_thread(
+                    db.db_manager.find_user_by_identity,
+                    identity_platform,
+                    author_id,
+                )
+                self._user_profile_cache[identity_key] = user_profile
+                if len(self._user_profile_cache) > 5000:
+                    self._user_profile_cache.popitem(last=False)
+            if user_profile:
+                author["name"] = user_profile["display_name"] or author.get("name", "")
+                author["profile_role"] = user_profile["role"]
+                payload["user_color"] = user_profile["color"]
+                payload["author"] = author
         configured_color = str(
             platform_config.get("brand_color") or platform_config.get("color") or ""
         ).strip()
@@ -210,7 +262,7 @@ class StreamTailApp:
             payload["platform_name"] = configured_name
         elif plugin and getattr(plugin, "display_name", None):
             payload["platform_name"] = plugin.display_name
-        self._spawn(broadcast_chat_message_to_web(payload))
+        await broadcast_chat_message_to_web(payload)
 
     def update_app_config(self, new_config: dict[str, Any]) -> None:
         if new_config is not self.config:
@@ -219,6 +271,8 @@ class StreamTailApp:
 
         save_config(self.config)
         self.tts_service.config = self.config.get("tts", {})
+        self.tts_service.donations_config = self.config.get("donations", {})
+        self._spawn(self.donation_service.configure(self.config.get("donations", {})))
         existing_plugins = set(self.plugin_manager.all())
         self.plugin_manager.load_plugins()
         platform_config = self.config.get("platforms", {})
@@ -278,6 +332,7 @@ class StreamTailApp:
         logger.info("Остановка StreamTail (Graceful Shutdown)...")
         self.scheduler.stop()
         self.tts_service.stop()
+        await self.donation_service.shutdown()
 
         try:
             await stop_web_server()

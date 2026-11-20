@@ -55,6 +55,26 @@ def select_broadcast_dialog(parent_card, platform: str, app_core):
                             font=("Segoe UI", 10))
     lbl_loading.pack(pady=10)
 
+    plugin = app_core.plugin_manager.get(platform)
+    youtube_search_var = None
+    if _platform_type(platform) == "youtube":
+        search_frame = ttk.Frame(dialog, padding=(15, 0))
+        search_frame.pack(fill="x")
+        youtube_search_var = tk.StringVar(
+            master=dialog,
+            value=str(getattr(plugin, "config", {}).get("channel", "") or ""),
+        )
+        ttk.Entry(
+            search_frame,
+            textvariable=youtube_search_var,
+            width=42,
+        ).pack(side="left", fill="x", expand=True)
+        ttk.Button(
+            search_frame,
+            text="Найти эфиры канала",
+            command=lambda: asyncio.create_task(fetch_and_fill(youtube_search_var.get().strip())),
+        ).pack(side="left", padx=(6, 0))
+
     colors = theme_manager.get_theme_colors()
 
     listbox = tk.Listbox(
@@ -72,7 +92,7 @@ def select_broadcast_dialog(parent_card, platform: str, app_core):
 
     broadcasts = []
 
-    async def fetch_and_fill():
+    async def fetch_and_fill(channel_name: str = ""):
         nonlocal broadcasts
         plugin = app_core.plugin_manager.get(platform)
         if not plugin:
@@ -92,7 +112,10 @@ def select_broadcast_dialog(parent_card, platform: str, app_core):
             return
 
         if hasattr(plugin, "get_broadcasts"):
-            broadcasts = await plugin.get_broadcasts()
+            if _platform_type(platform) == "youtube":
+                broadcasts = await plugin.get_broadcasts(channel_name=channel_name)
+            else:
+                broadcasts = await plugin.get_broadcasts()
             try:
                 if not (lbl_loading.winfo_exists() and listbox.winfo_exists()):
                     return
@@ -123,7 +146,7 @@ def select_broadcast_dialog(parent_card, platform: str, app_core):
             except tk.TclError:
                 pass
 
-    asyncio.create_task(fetch_and_fill())
+    asyncio.create_task(fetch_and_fill(youtube_search_var.get().strip() if youtube_search_var else ""))
 
     def save_selection():
         sel = listbox.curselection()

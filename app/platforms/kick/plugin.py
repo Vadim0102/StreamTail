@@ -75,6 +75,23 @@ def _extract_kick_metadata(ch_data: dict) -> tuple[str, str, int, bool]:
     return str(title).strip(), str(game).strip(), int(viewers), is_live
 
 
+def _extract_kick_thumbnail(ch_data: dict) -> str:
+    if not isinstance(ch_data, dict):
+        return ""
+    if "data" in ch_data and isinstance(ch_data["data"], dict):
+        ch_data = ch_data["data"]
+    elif "data" in ch_data and isinstance(ch_data["data"], list) and ch_data["data"]:
+        ch_data = ch_data["data"][0]
+
+    stream_data = ch_data.get("livestream") or ch_data.get("stream") or {}
+    if not isinstance(stream_data, dict):
+        return ""
+    thumbnail = stream_data.get("thumbnail_url") or stream_data.get("thumbnail")
+    if isinstance(thumbnail, dict):
+        thumbnail = thumbnail.get("url") or thumbnail.get("src")
+    return thumbnail if isinstance(thumbnail, str) else ""
+
+
 class KickPlugin(BasePlugin):
     local_chat_echo_required = True
 
@@ -118,16 +135,51 @@ class KickPlugin(BasePlugin):
 
     @property
     def token(self) -> str:
-        raw_token = self.token_data.get("access_token") or self.config.get("token", "").strip()
+        raw_token = (
+            self.get_credential_secret()
+            or self.token_data.get("access_token")
+            or self.config.get("token", "").strip()
+        )
         return token_parser.parse_any_cookie_format(raw_token)
 
     @property
     def cookie_token(self) -> str:
-        return token_parser.parse_any_cookie_format(self.config.get("token", ""))
+        raw_token = (
+            self.get_credential_secret()
+            or self.config.get("token", "").strip()
+        )
+        if not raw_token or not token_parser.is_cookie_format(raw_token):
+            return ""
+        return token_parser.parse_any_cookie_format(raw_token)
+
+    @property
+    def chat_token(self) -> str:
+        raw_token = (
+            self.get_credential_secret(chat=True)
+            or self.token_data.get("access_token")
+            or self.config.get("token", "").strip()
+        )
+        return token_parser.parse_any_cookie_format(raw_token)
+
+    @property
+    def chat_cookie_token(self) -> str:
+        raw_token = (
+            self.get_credential_secret(chat=True)
+            or self.get_credential_secret()
+            or self.token_data.get("access_token")
+            or self.config.get("token", "").strip()
+        )
+        if not raw_token or not token_parser.is_cookie_format(raw_token):
+            return ""
+        return token_parser.parse_any_cookie_format(raw_token)
 
     @property
     def is_unofficial(self) -> bool:
         return token_parser.is_cookie_format(self.token)
+
+    @property
+    def chat_is_unofficial(self) -> bool:
+        return token_parser.is_cookie_format(self.chat_token)
 
     @property
     def broadcaster_id(self) -> str:
@@ -184,6 +236,22 @@ class KickPlugin(BasePlugin):
             auth_str = active_token if active_token.lower().startswith("bearer ") else f"Bearer {active_token}"
             headers["Authorization"] = auth_str
 
+        return headers
+
+    @property
+    def chat_headers(self) -> dict:
+        headers = self.public_headers.copy()
+        cookie = self.chat_cookie_token
+        active_token = self.chat_token
+        if cookie:
+            headers["Cookie"] = cookie
+            xsrf = token_parser.extract_cookie(cookie, "XSRF-TOKEN")
+            if xsrf:
+                headers["X-XSRF-TOKEN"] = urllib.parse.unquote(xsrf)
+        if active_token and not self.chat_is_unofficial:
+            headers["Authorization"] = (
+                active_token if active_token.lower().startswith("bearer ") else f"******"
+            )
         return headers
 
     async def _fetch_user_login(self) -> str:
@@ -359,8 +427,10 @@ class KickPlugin(BasePlugin):
                     if resp.status_code == 200:
                         data = resp.json().get("data", [])
                         if data:
-                            title, game, viewers, is_live = _extract_kick_metadata(data[0])
+                            stream_data = data[0]
+                            title, game, viewers, is_live = _extract_kick_metadata(stream_data)
                             status.update({"is_live": is_live, "viewers": viewers, "title": title, "game": game})
+                            status["thumbnail_url"] = _extract_kick_thumbnail(stream_data)
                             return status
                     else:
                         logger.debug(f"Kick Official API status HTTP {resp.status_code}: {resp.text[:150]}")
@@ -385,6 +455,7 @@ class KickPlugin(BasePlugin):
                         data = resp.json()
                         title, game, viewers, is_live = _extract_kick_metadata(data)
                         status.update({"is_live": is_live, "viewers": viewers, "title": title, "game": game})
+                        status["thumbnail_url"] = _extract_kick_thumbnail(data)
                         return status
             except Exception as e:
                 last_network_error = e

@@ -12,6 +12,7 @@ class EventType(str, Enum):
     CHAT_MESSAGE_DELETED = "chat.message_deleted"
     CHAT_MESSAGE_ID_UPDATED = "chat.message_id_updated"
     CHAT_USER_BANNED = "chat.user_banned"
+    CHAT_REACTIONS_UPDATED = "chat.reactions_updated"
     CHAT_HISTORY_LOADED = "chat.history_loaded"
     STREAM_STATUS_CHECKED = "stream.status_checked"
     PLUGINS_LOADED = "plugins.loaded"

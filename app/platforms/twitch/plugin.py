@@ -14,12 +14,19 @@ class TwitchPlugin(BasePlugin):
 
     def __init__(self, config=None):
         super().__init__(config)
-        self.client_id = self.config.get("client_id")
 
         self.api_client = TwitchHelixClient(self)
         self.chat_client = TwitchIRCClient(self)
         self.eventsub_client = TwitchEventSubClient(self)
         self._token_refresh_lock = asyncio.Lock()
+
+    @property
+    def client_id(self):
+        return self.get_credential_value("client_id") or self.config.get("client_id", "")
+
+    @property
+    def client_secret(self):
+        return self.get_credential_value("client_secret") or self.config.get("client_secret", "")
 
     def get_icon_image(self):
         from PIL import Image, ImageDraw
@@ -45,7 +52,7 @@ class TwitchPlugin(BasePlugin):
 
     @property
     def token(self):
-        return self.token_data.get("access_token")
+        return self.get_credential_secret() or self.token_data.get("access_token")
 
     @property
     def broadcaster_id(self):
@@ -66,6 +73,8 @@ class TwitchPlugin(BasePlugin):
         return raw.strip().lower()
 
     async def _ensure_token_valid(self) -> bool:
+        if self.get_credential_secret():
+            return True
         if is_token_valid("twitch"):
             return True
 
@@ -76,7 +85,7 @@ class TwitchPlugin(BasePlugin):
             tdata = self.token_data
             r_token = tdata.get("refresh_token")
             c_id = tdata.get("client_id") or self.client_id
-            c_sec = tdata.get("client_secret")
+            c_sec = tdata.get("client_secret") or self.client_secret
 
             if r_token and c_id and c_sec:
                 from app.auth import twitch_auth

@@ -188,7 +188,7 @@ class YouTubePlugin(BasePlugin):
 
     @property
     def token(self):
-        return self.token_data.get("access_token")
+        return self.get_credential_secret() or self.token_data.get("access_token")
 
     @property
     def channel_slug(self) -> str:
@@ -247,6 +247,8 @@ class YouTubePlugin(BasePlugin):
         self.api_client.ended_broadcast_id = None
 
     async def _ensure_token_valid(self) -> bool:
+        if self.get_credential_secret():
+            return True
         if is_token_valid("youtube"):
             return True
 
@@ -256,8 +258,8 @@ class YouTubePlugin(BasePlugin):
 
             tdata = self.token_data
             r_token = tdata.get("refresh_token")
-            c_id = tdata.get("client_id") or self.config.get("client_id", "")
-            c_sec = tdata.get("client_secret") or self.config.get("client_secret", "")
+            c_id = tdata.get("client_id") or self.get_credential_value("client_id") or self.config.get("client_id", "")
+            c_sec = tdata.get("client_secret") or self.get_credential_value("client_secret") or self.config.get("client_secret", "")
 
             if r_token and c_id and c_sec:
                 from app.auth import youtube_auth
@@ -281,8 +283,8 @@ class YouTubePlugin(BasePlugin):
 
             tdata = self.token_data
             r_token = tdata.get("refresh_token")
-            c_id = tdata.get("client_id") or self.config.get("client_id", "")
-            c_sec = tdata.get("client_secret") or self.config.get("client_secret", "")
+            c_id = tdata.get("client_id") or self.get_credential_value("client_id") or self.config.get("client_id", "")
+            c_sec = tdata.get("client_secret") or self.get_credential_value("client_secret") or self.config.get("client_secret", "")
 
             if r_token and c_id and c_sec:
                 from app.auth import youtube_auth
@@ -395,12 +397,12 @@ class YouTubePlugin(BasePlugin):
         await self._ensure_token_valid()
         return await self.api_client.edit_broadcast(broadcast_id, title=title, category_id=category_id, description=description, privacy=privacy)
 
-    async def get_broadcasts(self) -> list:
+    async def get_broadcasts(self, channel_name: str | None = None) -> list:
         if not self.token:
             raise RuntimeError("YouTube OAuth access token is missing.")
         if not await self._ensure_token_valid():
             raise RuntimeError("YouTube OAuth token is expired and could not be refreshed.")
-        channel_name = str(self.config.get("channel") or "").strip()
+        channel_name = str(channel_name or self.config.get("channel") or "").strip()
         if not channel_name:
             configured_broadcast = str(self.config.get("broadcast_id") or "").strip()
             is_video_reference = (

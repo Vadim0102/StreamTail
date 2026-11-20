@@ -84,7 +84,7 @@
 
             const target = document.body.dataset.target;
             const destination = new URL(
-                target === "overlay" ? "/chat" : target === "dock" ? "/static/dock.html" : "/",
+                target === "overlay" ? "/chat" : target === "dock" ? "/dock" : "/",
                 `${socketUrl.protocol === "wss:" ? "https:" : "http:"}//${socketUrl.host}`
             );
             if (token) destination.searchParams.set("token", token);

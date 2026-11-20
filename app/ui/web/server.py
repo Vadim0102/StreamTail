@@ -62,6 +62,16 @@ class LocalOriginGuard:
         await self.app(scope, receive, send)
 
 
+class StreamTailStaticFiles(StaticFiles):
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        if path.lower().endswith((".html", ".js", ".css")):
+            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+        return response
+
+
 app = FastAPI(title="StreamTail API")
 app.add_middleware(LocalOriginGuard)
 app.add_middleware(
@@ -85,7 +95,7 @@ def get_core_app():
 # Монтирование локальной директории статики для инкапсуляции веб-модуля
 try:
     static_dir = Path(__file__).resolve().parent / "static"
-    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+    app.mount("/static", StreamTailStaticFiles(directory=str(static_dir)), name="static")
 except Exception as e:
     logger.error(f"Web Server: ошибка монтирования статики: {e!r}")
 

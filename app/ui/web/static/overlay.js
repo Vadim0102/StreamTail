@@ -106,7 +106,34 @@ function overlayAuthorClass(platform, author) {
     return `author-${safePart(platform)}-${safePart(author)}`;
 }
 
+const reactionUpdates = new Map();
+function renderReactionUpdate(data) {
+    const platform = String(data.platform || "").toLowerCase();
+    const reactions = Array.isArray(data.reactions) ? data.reactions : [];
+    if (!platform || !reactions.length) reactionUpdates.delete(platform);
+    else reactionUpdates.set(platform, reactions);
+    let bar = document.getElementById("reaction-bar");
+    if (!bar) {
+        bar = document.createElement("div");
+        bar.id = "reaction-bar";
+        bar.className = "reaction-bar";
+        container.appendChild(bar);
+    }
+    bar.replaceChildren();
+    for (const [platformId, values] of reactionUpdates) {
+        const item = document.createElement("span");
+        item.className = "reaction-platform";
+        item.textContent = `${platformId}: ${values.map(reaction => `${reaction.emoji} ${reaction.count}`).join("  ")}`;
+        bar.append(item);
+    }
+    bar.hidden = reactionUpdates.size === 0;
+}
+
 function handleOverlayMessage(data) {
+    if (data.action === "reaction_update") {
+        renderReactionUpdate(data);
+        return;
+    }
     if (data.action === "update_id") {
         const oldId = overlayMessageId(data.platform, data.old_id);
         const el = document.getElementById(oldId);
@@ -155,9 +182,13 @@ function handleOverlayMessage(data) {
             }
         });
     }
+    const profileRole = String(msg.author?.profile_role || "");
+    if (profileRole && profileRole.toLowerCase() !== "viewer") {
+        badgesHtml += `<span class="profile-role">${escapeHTML(profileRole)}</span>`;
+    }
 
     const configuredColor = /^#[0-9a-fA-F]{6}$/.test(msg.platform_color || "") ? msg.platform_color : "";
-    const authorColor = "#f5f5f7";
+    const authorColor = /^#[0-9a-fA-F]{6}$/.test(msg.user_color || "") ? msg.user_color : "#f5f5f7";
     const channelHtml = msg.channel_label
         ? `<span class="channel-label" title="${escapeHTML(msg.channel_label)}">${escapeHTML(msg.channel_label)}</span>`
         : "";
@@ -170,7 +201,7 @@ function handleOverlayMessage(data) {
                 ${badgesHtml ? `<span class="badges-wrapper">${badgesHtml}</span>` : ""}
                 <span class="author-name" style="color: ${authorColor}">${escapeHTML(authorName)}</span>:
             </span>
-            <span class="text-content">${formatMessageText(msg.text)}</span>
+            <span class="text-content">${formatTenorMessageText(msg.text, msg.tenor_media)}</span>
         </div>
     `;
     if (msg.platform_color && /^#[0-9a-fA-F]{6}$/.test(msg.platform_color)) {
@@ -196,6 +227,24 @@ function handleOverlayMessage(data) {
             removeElementGracefully(box);
         }, fadeTimeoutMs);
     }
+}
+
+function formatTenorMessageText(text, media) {
+    const command = /^\/tenor\s+(\d{4,22})$/i.exec(String(text || "").trim());
+    const isTenorMedia = rawUrl => {
+        try {
+            const url = new URL(rawUrl);
+            return url.protocol === "https:" && /^media\d*\.tenor\.com$/i.test(url.hostname);
+        } catch {
+            return false;
+        }
+    };
+    if (!command || String(media?.id) !== command[1]) return formatMessageText(text);
+    const gif = isTenorMedia(media.gif) ? media.gif : "";
+    const video = isTenorMedia(media.webm) ? media.webm : isTenorMedia(media.mp4) ? media.mp4 : "";
+    if (gif) return `<img class="chat-tenor" src="${escapeHTML(gif)}" alt="${escapeHTML(media.alt || "GIF Tenor")}" loading="lazy" referrerpolicy="no-referrer">`;
+    if (video) return `<video class="chat-tenor" src="${escapeHTML(video)}" autoplay muted loop playsinline aria-label="${escapeHTML(media.alt || "GIF Tenor")}"></video>`;
+    return formatMessageText(text);
 }
 
 function markDeleted(el) {

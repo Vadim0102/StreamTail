@@ -1,6 +1,7 @@
 import re
 import json
 import random
+import time
 import httpx
 from app.plugins.base import BasePlugin
 from app.auth.token_store import get_token, set_token
@@ -17,6 +18,7 @@ class RutubePlugin(BasePlugin):
         self._cached_channel_id = None
         self._auto_broadcast_id = ""
         self._resolved_numeric_id = ""
+        self._last_auth_warning = 0.0
 
         from app.platforms.rutube.chat import RutubeChatClient
         self.chat_client = RutubeChatClient(self)
@@ -68,7 +70,23 @@ class RutubePlugin(BasePlugin):
 
     @property
     def token(self) -> str:
-        return self.config.get("token", "").strip()
+        return self.get_credential_secret() or self.config.get("token", "").strip()
+
+    @property
+    def chat_token(self) -> str:
+        return self.get_credential_secret(chat=True) or self.token
+
+    def _warn_stale_credentials(self, status_code: int, endpoint: str) -> None:
+        if status_code not in (401, 403) or not self.token:
+            return
+        now = time.monotonic()
+        if now - self._last_auth_warning < 300:
+            return
+        self._last_auth_warning = now
+        logger.warning(
+            f"RUTUBE: {endpoint} вернул HTTP {status_code}. Cookies/API-токен устарел "
+            "или не имеет доступа; обновите credentials в настройках."
+        )
 
     @property
     def broadcast_id(self) -> str:
@@ -82,6 +100,13 @@ class RutubePlugin(BasePlugin):
 
     @property
     def headers(self) -> dict:
+        return self._headers_for_token(self.token)
+
+    @property
+    def chat_headers(self) -> dict:
+        return self._headers_for_token(self.chat_token)
+
+    def _headers_for_token(self, token: str) -> dict:
         hdrs = {
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8",
@@ -89,8 +114,8 @@ class RutubePlugin(BasePlugin):
             "Origin": "https://studio.rutube.ru",
             "Referer": "https://studio.rutube.ru/"
         }
-        if self.token:
-            cleaned_cookies = token_parser.parse_any_cookie_format(self.token)
+        if token:
+            cleaned_cookies = token_parser.parse_any_cookie_format(token)
             if token_parser.is_cookie_format(cleaned_cookies):
                 hdrs["Cookie"] = cleaned_cookies
                 csrf = token_parser.extract_cookie(cleaned_cookies, "csrftoken") or \
@@ -98,7 +123,7 @@ class RutubePlugin(BasePlugin):
                 if csrf:
                     hdrs["X-CSRFToken"] = csrf
             else:
-                hdrs["Authorization"] = f"Token {self.token}"
+                hdrs["Authorization"] = f"Token {token}"
         return hdrs
 
     async def _auto_fetch_user_profile(self) -> str:
@@ -148,9 +173,16 @@ class RutubePlugin(BasePlugin):
                         results = data.get("results", []) if isinstance(data, dict) else data
                         if isinstance(results, list) and len(results) > 0:
                             first = results[0]
-                            stream_id = str(first.get("id") or first.get("video") or "")
-                            if stream_id:
-                                self._auto_broadcast_id = stream_id
+                            selected = next(
+                                (item for item in results if str(item.get("stream_status", "")).lower() == "wait"),
+                                None,
+                            )
+                            selected = selected or next(
+                                (item for item in results if str(item.get("stream_status", "")).lower() == "actual"),
+                                None,
+                            )
+                            if selected:
+                                self._auto_broadcast_id = str(selected.get("id") or selected.get("video") or "")
 
                             cid = first.get("channel_id") or first.get("author", {}).get("id")
                             if cid:
@@ -282,6 +314,9 @@ class RutubePlugin(BasePlugin):
         if not self.channel_id and not self.broadcast_id:
             await self._auto_fetch_user_profile()
 
+        if not self.broadcast_id and self.token:
+            await self.get_broadcasts()
+
         if not self.channel_id and not self.broadcast_id:
             return status
 
@@ -290,6 +325,8 @@ class RutubePlugin(BasePlugin):
                 async with http_client.create_client(proxy_url=self.proxy_url, timeout=10.0) as client:
                     stream_url = f"https://studio.rutube.ru/api/v2/video/stream/{self.broadcast_id}/"
                     resp = await client.get(stream_url, headers=self.headers)
+                    if resp.status_code in (401, 403):
+                        self._warn_stale_credentials(resp.status_code, "Studio API")
 
                     vote_url = f"https://studio.rutube.ru/api/numerator/video/{self.broadcast_id}/vote"
                     vote_resp = await client.get(vote_url, headers=self.headers)
@@ -380,6 +417,7 @@ class RutubePlugin(BasePlugin):
                 resp = await client.get(url, headers=self.headers)
 
                 if resp.status_code != 200:
+                    self._warn_stale_credentials(resp.status_code, "список Studio-трансляций")
                     logger.warning(
                         f"RUTUBE Студия: список трансляций вернул статус {resp.status_code}: {resp.text[:200]!r}"
                     )
@@ -408,8 +446,14 @@ class RutubePlugin(BasePlugin):
                         "status": item.get("stream_status", "offline"),
                     })
 
-                if res_list and not self._auto_broadcast_id:
-                    self._auto_broadcast_id = res_list[0]["id"]
+                if not str(self.config.get("broadcast_id") or "").strip():
+                    waiting = next((item for item in res_list if str(item["status"]).lower() == "wait"), None)
+                    active = next(
+                        (item for item in res_list if str(item["status"]).lower() in ("actual", "live", "online")),
+                        None,
+                    )
+                    selected = waiting or active
+                    self._auto_broadcast_id = selected["id"] if selected else ""
 
                 return res_list
 

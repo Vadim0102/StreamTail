@@ -5,6 +5,7 @@ import datetime
 import re
 import httpx
 import pytchat
+from types import SimpleNamespace
 from collections import OrderedDict
 from app.core.schemas import ChatMessage, ChatAuthor
 from app.utils import http_client
@@ -13,6 +14,115 @@ from app.utils import raw_log
 from app.utils.emotes import build_emote_img, replace_emote_substrings
 from app.platforms.youtube.api_quota import quota_error
 
+
+try:
+    _parse_pytchat_raw_action = pytchat.parse_raw_chat_action
+except AttributeError:
+    try:
+        from pytchat.processors.raw_parser import parse_raw_chat_action as _parse_pytchat_raw_action
+    except ImportError:
+        _parse_pytchat_raw_action = None
+
+
+class _RawPytchatProcessor:
+    def process(self, components):
+        return components
+
+
+def _parse_raw_action(action: dict) -> dict | None:
+    if _parse_pytchat_raw_action:
+        return _parse_pytchat_raw_action(action)
+    if not isinstance(action, dict):
+        return None
+
+    pending = [action]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, dict):
+            entity = current.get("emojiFountainDataEntity")
+            if isinstance(entity, dict):
+                return {
+                    "type": "emoji_fountain_update",
+                    "reactionBuckets": entity.get("reactionBuckets") or [],
+                    "updateTimeUsec": entity.get("updateTimeUsec"),
+                }
+            if "reactionBuckets" in current and "updateTimeUsec" in current:
+                return {
+                    "type": "emoji_fountain_update",
+                    "reactionBuckets": current.get("reactionBuckets") or [],
+                    "updateTimeUsec": current.get("updateTimeUsec"),
+                }
+            pending.extend(current.values())
+        elif isinstance(current, list):
+            pending.extend(current)
+
+    item = (action.get("addChatItemAction") or {}).get("item")
+    if not isinstance(item, dict):
+        return None
+    renderer = next(
+        (
+            item[key] for key in (
+                "liveChatTextMessageRenderer",
+                "liveChatPaidMessageRenderer",
+                "liveChatPaidStickerRenderer",
+                "liveChatMembershipItemRenderer",
+                "liveChatDonationAnnouncementRenderer",
+                "liveChatViewerEngagementMessageRenderer",
+                "liveChatModeChangeMessageRenderer",
+                "liveChatSponsorshipsGiftPurchaseAnnouncementRenderer",
+                "liveChatSponsorshipsGiftRedemptionAnnouncementRenderer",
+            )
+            if isinstance(item.get(key), dict)
+        ),
+        None,
+    )
+    if not renderer:
+        return None
+
+    message_runs = (renderer.get("message") or {}).get("runs") or []
+    message_ex, message_parts = [], []
+    for run in message_runs:
+        if not isinstance(run, dict):
+            continue
+        emoji = run.get("emoji")
+        if isinstance(emoji, dict):
+            shortcuts = emoji.get("shortcuts") or []
+            shortcut = str(shortcuts[0] if shortcuts else emoji.get("emojiId") or "")
+            thumbs = (emoji.get("image") or {}).get("thumbnails") or []
+            payload = {
+                "emojiId": emoji.get("emojiId"),
+                "text": shortcut,
+                "url": (thumbs[0].get("url") if thumbs else ""),
+            }
+            message_ex.append(payload)
+            message_parts.append(shortcut)
+        elif run.get("text"):
+            message_ex.append(run["text"])
+            message_parts.append(run["text"])
+    if not message_parts:
+        text = (renderer.get("message") or {}).get("text", "")
+        message_ex.append(text)
+        message_parts.append(text)
+
+    photos = (renderer.get("authorPhoto") or {}).get("thumbnails") or []
+    timestamp = renderer.get("timestampUsec", action.get("timestampUsec"))
+    try:
+        timestamp = int(timestamp) if timestamp is not None else None
+    except (TypeError, ValueError):
+        timestamp = None
+    author_name = (renderer.get("authorName") or {}).get("simpleText", "")
+    return {
+        "type": "textMessage",
+        "id": renderer.get("id"),
+        "message": "".join(str(part) for part in message_parts),
+        "messageEx": message_ex,
+        "timestampUsec": timestamp,
+        "author": {
+            "name": author_name,
+            "channelId": renderer.get("authorExternalChannelId"),
+            "photoUrl": photos[-1].get("url", "") if photos else "",
+        },
+    }
 
 
 def _extract_youtube_message_text(c, emotes_cache: dict = None) -> str:
@@ -24,7 +134,7 @@ def _extract_youtube_message_text(c, emotes_cache: dict = None) -> str:
             if isinstance(item, str):
                 parts.append(item)
             elif isinstance(item, dict):
-                e_name = item.get("name") or "emote"
+                e_name = item.get("name") or item.get("text") or item.get("emojiId") or "emote"
                 e_url = item.get("url") or ""
                 clean_name = e_name.strip(":")
                 if e_url:
@@ -300,6 +410,123 @@ class YouTubeChatClient:
             logger.error(f"YouTube Chat: ошибка парсинга сообщения pytchat: {e!r}")
             return None
 
+    def _parse_raw_message(self, action: dict, is_history: bool = False) -> ChatMessage | None:
+        try:
+            event = _parse_raw_action(action)
+            if not isinstance(event, dict) or event.get("type") != "textMessage":
+                return None
+
+            author_data = event.get("author") or {}
+            author_id = str(author_data.get("channelId") or "")
+            renderer = self._find_raw_message_renderer(action)
+            badges = renderer.get("authorBadges", []) if renderer else []
+            badge_names = []
+            for badge in badges:
+                renderer_badge = badge.get("liveChatAuthorBadgeRenderer", {}) if isinstance(badge, dict) else {}
+                badge_names.append(str(
+                    renderer_badge.get("tooltip")
+                    or renderer_badge.get("icon", {}).get("iconType", "")
+                ).casefold())
+            is_owner = self._is_broadcast_owner(author_id, any("owner" in name for name in badge_names))
+            is_mod = is_owner or any("moderator" in name or "mod" == name for name in badge_names)
+            is_sub = any("member" in name or "sponsor" in name or "subscriber" in name for name in badge_names)
+            roles = []
+            if is_owner:
+                roles.append("owner")
+            elif is_mod:
+                roles.append("moderator")
+            if is_sub:
+                roles.append("subscriber")
+
+            message_ex = event.get("messageEx") or []
+            if not message_ex:
+                message_ex = [event.get("message", "")]
+            message = SimpleNamespace(
+                id=event.get("id"),
+                author=SimpleNamespace(
+                    channelId=author_id,
+                    name=author_data.get("name") or "Anonymous",
+                    imageUrl=author_data.get("photoUrl") or "",
+                    isChatOwner=is_owner,
+                    isChatModerator=is_mod,
+                    isChatSponsor=is_sub,
+                ),
+                message=event.get("message", ""),
+                messageEx=message_ex,
+                timestamp=(int(event["timestampUsec"]) // 1000) if event.get("timestampUsec") else None,
+            )
+            parsed = self._parse_message(message, is_history=is_history)
+            if parsed:
+                parsed.author.badges = roles
+            return parsed
+        except Exception as e:
+            logger.error(f"YouTube Chat: ошибка разбора raw pytchat action: {e!r}")
+            return None
+
+    @staticmethod
+    def _find_raw_message_renderer(action: dict) -> dict | None:
+        renderer_keys = (
+            "liveChatTextMessageRenderer",
+            "liveChatPaidMessageRenderer",
+            "liveChatPaidStickerRenderer",
+            "liveChatMembershipItemRenderer",
+            "liveChatDonationAnnouncementRenderer",
+            "liveChatViewerEngagementMessageRenderer",
+            "liveChatModeChangeMessageRenderer",
+            "liveChatSponsorshipsGiftPurchaseAnnouncementRenderer",
+            "liveChatSponsorshipsGiftRedemptionAnnouncementRenderer",
+        )
+        pending = [action]
+        while pending:
+            value = pending.pop()
+            if isinstance(value, dict):
+                for key in renderer_keys:
+                    renderer = value.get(key)
+                    if isinstance(renderer, dict):
+                        return renderer
+                pending.extend(value.values())
+            elif isinstance(value, list):
+                pending.extend(value)
+        return None
+
+    def _emit_reaction_update(self, component: dict) -> None:
+        updates = component.get("updates") or []
+        latest = None
+        for update in updates:
+            try:
+                event = _parse_raw_action(update)
+            except Exception as exc:
+                logger.debug(f"YouTube Chat: ошибка разбора pytchat reaction update: {exc!r}")
+                continue
+            if isinstance(event, dict) and event.get("type") == "emoji_fountain_update":
+                latest = event
+        if latest is None:
+            return
+
+        reaction_counts: dict[str, int] = {}
+        for bucket in latest.get("reactionBuckets") or []:
+            for reaction in bucket.get("reactionsData") or []:
+                emoji = str(reaction.get("unicodeEmojiId") or "").strip()
+                try:
+                    count = max(0, int(reaction.get("reactionCount", 0)))
+                except (TypeError, ValueError):
+                    continue
+                if emoji and count:
+                    reaction_counts[emoji] = reaction_counts.get(emoji, 0) + count
+        reactions = [
+            {"emoji": emoji, "count": count}
+            for emoji, count in reaction_counts.items()
+        ]
+        from app.core.service_container import container
+        bus = container.get("event_bus")
+        if bus and self._main_loop and self._main_loop.is_running():
+            payload = {
+                "platform": self.plugin.instance_id,
+                "reactions": reactions,
+                "update_time_usec": latest.get("updateTimeUsec"),
+            }
+            self._main_loop.call_soon_threadsafe(bus.emit, "chat.reactions_updated", payload)
+
     def _emit_message(self, msg: ChatMessage):
         if not msg or not msg.id:
             return
@@ -404,10 +631,20 @@ class YouTubeChatClient:
 
                 httpx_client = httpx.Client(**client_kwargs)
 
+                processor = getattr(pytchat, "DummyProcessor", _RawPytchatProcessor)
                 try:
-                    chat = pytchat.create(video_id=broadcast_id, client=httpx_client, interruptable=False)
+                    chat = pytchat.create(
+                        video_id=broadcast_id,
+                        client=httpx_client,
+                        processor=processor(),
+                        interruptable=False,
+                    )
                 except TypeError:
-                    chat = pytchat.create(video_id=broadcast_id, interruptable=False)
+                    chat = pytchat.create(
+                        video_id=broadcast_id,
+                        processor=processor(),
+                        interruptable=False,
+                    )
 
                 poll_count = 0
 
@@ -429,12 +666,22 @@ class YouTubeChatClient:
                             raw_log.write_raw("youtube", {"pytchat_obj": repr(data)}, event="pytchat_poll", redact=True)
                     except Exception:
                         pass
-                    if data and data.items:
-                        for c in data.items:
-                            msg = self._parse_message(c, is_history=first_poll_ever)
-                            if msg:
-                                self._main_loop.call_soon_threadsafe(self._emit_message, msg)
-                        first_poll_ever = False
+                    if data:
+                        components = data if isinstance(data, list) else [data]
+                        had_chat_data = False
+                        for component in components:
+                            if not isinstance(component, dict):
+                                continue
+                            self._emit_reaction_update(component)
+                            actions = component.get("chatdata") or []
+                            if actions:
+                                had_chat_data = True
+                            for action in actions:
+                                msg = self._parse_raw_message(action, is_history=first_poll_ever)
+                                if msg and self._main_loop and self._main_loop.is_running():
+                                    self._main_loop.call_soon_threadsafe(self._emit_message, msg)
+                        if had_chat_data:
+                            first_poll_ever = False
 
                     poll_count += 1
                     stop_event.wait(0.2)

@@ -33,7 +33,7 @@ class RutubeChatClient:
         logger.info("RUTUBE Chat: опрос чата остановлен.")
 
     async def send_message(self, text: str, reply_parent_msg_id: str = None) -> bool:
-        if not self.plugin.token:
+        if not self.plugin.chat_token:
             logger.warning("RUTUBE Chat: Нет токена/кук для отправки сообщения.")
             return False
 
@@ -43,7 +43,7 @@ class RutubeChatClient:
             return False
 
         url = f"https://rutube.ru/api/chat/{broadcast_id}/"
-        headers = dict(self.plugin.headers)
+        headers = dict(self.plugin.chat_headers)
         headers["Content-Type"] = "application/json"
         headers["Origin"] = "https://rutube.ru"
         headers["Referer"] = f"https://rutube.ru/live/chat/{broadcast_id}/"
@@ -55,6 +55,7 @@ class RutubeChatClient:
         try:
             async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
                 resp = await client.post(url, headers=headers, json=payload)
+                self.plugin._warn_stale_credentials(resp.status_code, "чат API")
                 if resp.status_code in (200, 201):
                     data = resp.json()
                     msg_id = data.get("id")
@@ -80,11 +81,17 @@ class RutubeChatClient:
 
         try:
             broadcasts = await self.plugin.get_broadcasts()
+            if self.plugin.broadcast_id:
+                return self.plugin.broadcast_id
             if broadcasts:
-                for b in broadcasts:
-                    if b.get("status") in ("live", "actual", "wait", "online"):
-                        self.plugin._auto_broadcast_id = b["id"]
-                        return b["id"]
+                preferred = next((b for b in broadcasts if b.get("status") == "wait"), None)
+                preferred = preferred or next(
+                    (b for b in broadcasts if b.get("status") in ("live", "actual", "online")),
+                    None,
+                )
+                if preferred:
+                    self.plugin._auto_broadcast_id = preferred["id"]
+                    return preferred["id"]
         except Exception as e:
             logger.debug(f"RUTUBE Chat: ошибка автоопределения broadcast_id: {e!r}")
 
@@ -131,7 +138,8 @@ class RutubeChatClient:
         }
         try:
             async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
-                resp = await client.get(url, headers=self.plugin.headers, params=params)
+                resp = await client.get(url, headers=self.plugin.chat_headers, params=params)
+                self.plugin._warn_stale_credentials(resp.status_code, "чат API")
                 if resp.status_code == 200:
                     data = resp.json()
                     try:
@@ -159,7 +167,8 @@ class RutubeChatClient:
             "only_active": "true"
         }
         async with http_client.create_client(proxy_url=self.plugin.proxy_url, timeout=10.0) as client:
-            resp = await client.get(url, headers=self.plugin.headers, params=params)
+            resp = await client.get(url, headers=self.plugin.chat_headers, params=params)
+            self.plugin._warn_stale_credentials(resp.status_code, "чат API")
             if resp.status_code == 200:
                 data = resp.json()
                 try:

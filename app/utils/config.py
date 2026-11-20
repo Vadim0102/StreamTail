@@ -6,6 +6,7 @@ def load_config() -> dict:
     default_config = {
         "app": {"check_interval": 15, "version": version, "proxy_url": "", "overlay_token": ""},
         "favorites": {"games": ["Just Chatting", "Разговоры", "Игры", "Retro"]},
+        "credentials": [],
         "platforms": {
             "twitch": {"enabled": True, "client_id": "", "client_secret": "", "channel": ""},
             "youtube": {"enabled": True, "client_id": "", "client_secret": "", "broadcast_id": ""},
@@ -40,6 +41,19 @@ def load_config() -> dict:
         "overlay": {
             "hide_commands": False,
             "command_prefixes": "!./?$#"
+        },
+        "chat_features": {
+            "foxviewer_gifs": True,
+        },
+        "donations": {
+            "enabled": False,
+            "token": "",
+            "client_id": "",
+            "client_secret": "",
+            "minimum_amount": 0,
+            "show_amount": True,
+            "show_message": True,
+            "read_message": True,
         },
     }
 

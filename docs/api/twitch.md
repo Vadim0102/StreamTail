@@ -55,3 +55,13 @@
 * **Удаление сообщения**: `DELETE https://api.twitch.tv/helix/moderation/chat` (параметры: `broadcaster_id`, `moderator_id`, `message_id`)
 * **Закрепление сообщения**: `PUT https://api.twitch.tv/helix/chat/pins` (параметры: `broadcaster_id`, `moderator_id`, `message_id`)
 * **Блокировка / таймаут**: `POST https://api.twitch.tv/helix/moderation/bans` (параметры: `broadcaster_id`, `moderator_id`, тело: `user_id`, `duration`, `reason`)
+
+## 6. История чата и повторы после реконнекта
+
+При подключении IRC StreamTail запрашивает последние сообщения у
+`recent-messages.robotty.de`. Ответы истории дедуплицируются с IRC-сообщениями
+по `msg_id`. При повторном запросе после реконнекта только сообщения,
+полученные не ранее чем за 30 секунд до начала запроса, могут считаться
+новыми; более старые остаются `is_history` и не должны повторно показываться
+в веб-чате или озвучиваться. Ошибка/таймаут сервиса истории не останавливает
+IRC-подключение.
