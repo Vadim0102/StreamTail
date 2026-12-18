@@ -5,10 +5,14 @@
     if (legacyHosts.has(hostname)) {
         const pageName = window.location.pathname.split("/").pop() || "index.html";
         const destination = new URL(pageName, canonicalBase);
+        const legacyToken = new URLSearchParams(window.location.search).get("token");
         for (const [key, value] of new URLSearchParams(window.location.search)) {
             if (key !== "token") destination.searchParams.append(key, value);
         }
-        window.location.replace(destination.href + window.location.hash);
+        const fragment = new URLSearchParams(window.location.hash.slice(1));
+        if (legacyToken && !fragment.has("token")) fragment.set("token", legacyToken);
+        destination.hash = fragment.toString();
+        window.location.replace(destination.href);
         return;
     }
 
@@ -20,16 +24,19 @@
     const appFrame = document.getElementById("app-frame");
     const bootCard = document.querySelector(".boot-card");
     const wsOverride = params.get("ws") || "";
-    let token = params.get("token") || "";
+    const fragmentParams = new URLSearchParams(window.location.hash.slice(1));
+    let token = fragmentParams.get("token") || params.get("token") || "";
     let confirmedRemoteHost = "";
     let checking = false;
+    let awaitingToken = false;
     let frameUrl = "";
     let backendOrigin = "";
+    let authPromptTimer = null;
 
-    if (token) {
-        params.delete("token");
+    if (params.has("token")) {
         const cleanUrl = new URL(window.location.href);
         cleanUrl.searchParams.delete("token");
+        if (token) cleanUrl.hash = `token=${encodeURIComponent(token)}`;
         window.history.replaceState(null, "", cleanUrl);
     }
 
@@ -63,14 +70,14 @@
         }
         const httpUrl = new URL(socketUrl.href);
         httpUrl.protocol = socketUrl.protocol === "wss:" ? "https:" : "http:";
-        httpUrl.pathname = "/api/status";
+        httpUrl.pathname = "/api/access";
         httpUrl.search = "";
         backendOrigin = httpUrl.origin;
         return { socketUrl, httpUrl };
     }
 
     async function checkBackend() {
-        if (checking || (!appFrame.hidden && frameUrl)) return;
+        if (checking || awaitingToken || frameUrl) return;
         checking = true;
         try {
             const { socketUrl, httpUrl } = getBackend();
@@ -93,6 +100,15 @@
                     ? "Разрешите публичной странице доступ к локальной сети в браузере и проверьте, что StreamTail запущен."
                     : "Проверьте адрес сервера и доступность сети.";
                 throw new Error(`${error.message || "Сеть недоступна"} (${httpUrl.origin}). ${hint}`);
+            }
+
+            if (!token) {
+                status.textContent = "Введите ключ оверлея для подключения к StreamTail.";
+                tokenForm.hidden = false;
+                spinner.hidden = true;
+                setBootCardVisible(true);
+                awaitingToken = true;
+                return;
             }
 
             const target = document.body.dataset.target;
@@ -122,9 +138,15 @@
         event.preventDefault();
         token = tokenInput.value.trim();
         if (!token) return;
+        awaitingToken = false;
         tokenForm.hidden = true;
-        if (appFrame.hidden) checkBackend();
-        else sendTokenToFrame();
+        if (frameUrl) {
+            appFrame.hidden = false;
+            setBootCardVisible(false);
+            sendTokenToFrame();
+        } else {
+            checkBackend();
+        }
     });
 
     function sendTokenToFrame() {
@@ -135,15 +157,38 @@
     appFrame.addEventListener("load", sendTokenToFrame);
     window.addEventListener("message", event => {
         if (event.source !== appFrame.contentWindow || event.origin !== backendOrigin) return;
+        if (event.data?.action === "streamtail-authenticated") {
+            if (authPromptTimer) clearTimeout(authPromptTimer);
+            authPromptTimer = null;
+            appFrame.hidden = false;
+            setBootCardVisible(false);
+            tokenForm.hidden = true;
+            return;
+        }
         if (event.data?.action === "streamtail-auth-required") {
-            appFrame.hidden = true;
-            setBootCardVisible(true);
-            status.textContent = "StreamTail запущен, но требуется ключ доступа.";
-            tokenForm.hidden = false;
-            spinner.hidden = true;
-            tokenInput.focus();
+            if (token) {
+                sendTokenToFrame();
+                if (!authPromptTimer) {
+                    authPromptTimer = window.setTimeout(() => {
+                        authPromptTimer = null;
+                        showTokenPrompt();
+                    }, 2000);
+                }
+                return;
+            }
+            showTokenPrompt();
         }
     });
+
+    function showTokenPrompt() {
+        awaitingToken = true;
+        appFrame.hidden = true;
+        setBootCardVisible(true);
+        status.textContent = "StreamTail запущен, но требуется ключ доступа.";
+        tokenForm.hidden = false;
+        spinner.hidden = true;
+        tokenInput.focus();
+    }
 
     checkBackend();
     window.setInterval(checkBackend, 5000);

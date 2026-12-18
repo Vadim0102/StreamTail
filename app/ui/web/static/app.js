@@ -13,9 +13,12 @@ function notify(message, type) {
 let settingsDirty = false, reconnectTimer = null;
 const token = $("token");
 const queryToken = new URLSearchParams(location.search).get("token") || "";
-token.value = queryToken || localStorage.getItem("streamtail-token") || "";
+const fragmentToken = new URLSearchParams(location.hash.slice(1)).get("token") || "";
+token.value = fragmentToken || queryToken || localStorage.getItem("streamtail-token") || "";
 if (queryToken) localStorage.setItem("streamtail-token", queryToken);
 let adminToken = localStorage.getItem("streamtail-admin-token") || "";
+let overlayAccessToken = "";
+let embeddedRefreshTimer = null;
 window.addEventListener("message", event => {
     if (window.parent === window || event.source !== window.parent || event.origin !== "https://vadim0102.github.io") return;
     if (event.data?.action !== "streamtail-auth" || typeof event.data.token !== "string") return;
@@ -23,7 +26,13 @@ window.addEventListener("message", event => {
     token.value = event.data.token.trim();
     connectChat();
     loadConfig();
+    loadAccess();
     refresh();
+    if (!embeddedRefreshTimer) {
+        embeddedRefreshTimer = setInterval(() => {
+            if (!document.hidden) refresh();
+        }, 15000);
+    }
 });
 const api = path => path;
 let socket, platforms = [], configData = {};
@@ -75,7 +84,10 @@ async function request(path, options = {}) {
         ...options,
         headers: { "Content-Type": "application/json", ...(options.headers || {}) }
     });
-    if (response.status === 401 && window.parent !== window) {
+    if (response.ok && (adminToken || token.value.trim()) && window.parent !== window) {
+        window.parent.postMessage({ action: "streamtail-authenticated" }, "*");
+    }
+    if (response.status === 401 && path !== "/api/access/keys" && window.parent !== window) {
         window.parent.postMessage({ action: "streamtail-auth-required" }, "*");
     }
     if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || `HTTP ${response.status}`);
@@ -97,6 +109,18 @@ async function loadAccess() {
         $("disable-access").style.display = data.enabled ? "" : "none";
         $("rotate-access").style.display = data.enabled ? "" : "none";
     } catch (error) { $("access-status").textContent = error.message; }
+    if (window.parent !== window) {
+        overlayAccessToken = "";
+        refreshOverlayLinks();
+        return;
+    }
+    try {
+        const keys = await request("/api/access/keys");
+        overlayAccessToken = keys.overlay_token || "";
+    } catch {
+        overlayAccessToken = "";
+    }
+    refreshOverlayLinks();
 }
 function escapeHtml(value) { return String(value ?? "").replace(/[&<>'"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[c])); }
 function renderChatText(value) {
@@ -758,7 +782,8 @@ function fieldByPath(path) {
 function refreshOverlayLinks() {
     let remoteValue = fieldByPath(["app", "remote_overlay_url"])?.value.trim() || "https://vadim0102.github.io/StreamTail/overlay.html";
     if (!/^https?:\/\//i.test(remoteValue)) remoteValue = `https://${remoteValue}`;
-    const localUrl = `${location.origin}/chat`;
+    const tokenFragment = overlayAccessToken ? `#token=${encodeURIComponent(overlayAccessToken)}` : "";
+    const localUrl = `${location.origin}/chat${tokenFragment}`;
     const isLoopbackHost = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname.toLowerCase());
     const wsScheme = location.protocol === "https:" && !isLoopbackHost ? "wss" : "ws";
     const wsUrl = `${wsScheme}://${location.host}/api/chat/ws`;
@@ -768,6 +793,7 @@ function refreshOverlayLinks() {
         if (!["http:", "https:"].includes(remotePage.protocol)) throw new Error("Unsupported overlay URL protocol.");
         remotePage.searchParams.set("ws", wsUrl);
         remotePage.searchParams.delete("token");
+        remotePage.hash = tokenFragment;
         remoteUrl = remotePage.toString();
         const dashboardPage = new URL(remotePage);
         dashboardPage.pathname = dashboardPage.pathname.replace(/[^/]+$/, "dashboard.html");
@@ -802,7 +828,7 @@ function refreshOverlayLinks() {
     }
 }
 function renderOverlayLinks() {
-    $("overlay-links").innerHTML = `<section class="platform-config"><h4>Публичные страницы</h4><p class="muted">Страницы StreamTail размещены через GitHub Pages в app/ui/web/static/public. Подключение к вашему StreamTail выполняется браузером; внешний адрес сервера запрашивает подтверждение.</p><div class="config-field config-field-wide"><span>Публичный дашборд — vadim0102.github.io/StreamTail/dashboard.html</span><div class="copy-field"><input id="dashboard-remote-link" aria-label="Публичный дашборд" readonly><button type="button" class="secondary" data-copy-overlay="dashboard-remote-link">Копировать</button><a id="dashboard-public-open" target="_blank" rel="noopener noreferrer">Открыть дашборд</a></div></div><div class="config-field config-field-wide"><span>Публичный OBS-оверлей — vadim0102.github.io/StreamTail/overlay.html</span><div class="copy-field"><input id="overlay-remote-link" aria-label="Публичный оверлей" readonly><button type="button" class="secondary" data-copy-overlay="overlay-remote-link">Копировать</button><a id="overlay-public-open" target="_blank" rel="noopener noreferrer">Открыть оверлей</a></div></div><div class="config-field config-field-wide"><span>Публичный OBS Dock — vadim0102.github.io/StreamTail/dock.html</span><div class="copy-field"><input id="dock-remote-link" aria-label="Публичный OBS Dock" readonly><button type="button" class="secondary" data-copy-overlay="dock-remote-link">Копировать</button><a id="dock-public-open" target="_blank" rel="noopener noreferrer">Открыть Dock</a></div></div><p class="muted">В ссылках указан только адрес сервера. Ключ доступа спрашивается страницей отдельно и не добавляется в URL.</p><button type="button" class="secondary" id="generate-overlay-token">🎲 Сгенерировать токен доступа</button></section>`;
+    $("overlay-links").innerHTML = `<section class="platform-config"><h4>Публичные страницы</h4><p class="muted">Страницы StreamTail размещены через GitHub Pages в app/ui/web/static/public. Ключ встроен во фрагмент ссылки (#token=...), не отправляется серверу GitHub Pages и передаётся локальному клиенту после загрузки.</p><div class="config-field config-field-wide"><span>Публичный дашборд — vadim0102.github.io/StreamTail/dashboard.html</span><div class="copy-field"><input id="dashboard-remote-link" aria-label="Публичный дашборд" readonly><button type="button" class="secondary" data-copy-overlay="dashboard-remote-link">Копировать</button><a id="dashboard-public-open" target="_blank" rel="noopener noreferrer">Открыть дашборд</a></div></div><div class="config-field config-field-wide"><span>Публичный OBS-оверлей — vadim0102.github.io/StreamTail/overlay.html</span><div class="copy-field"><input id="overlay-remote-link" aria-label="Публичный оверлей" readonly><button type="button" class="secondary" data-copy-overlay="overlay-remote-link">Копировать</button><a id="overlay-public-open" target="_blank" rel="noopener noreferrer">Открыть оверлей</a></div></div><div class="config-field config-field-wide"><span>Публичный OBS Dock — vadim0102.github.io/StreamTail/dock.html</span><div class="copy-field"><input id="dock-remote-link" aria-label="Публичный OBS Dock" readonly><button type="button" class="secondary" data-copy-overlay="dock-remote-link">Копировать</button><a id="dock-public-open" target="_blank" rel="noopener noreferrer">Открыть Dock</a></div></div><p class="muted">Используйте копируемую ссылку в OBS. Фрагмент с ключом не передаётся в HTTP-запросах или Referer.</p><button type="button" class="secondary" id="generate-overlay-token">🎲 Сгенерировать токен доступа</button></section>`;
     refreshOverlayLinks();
     $("overlay-links").querySelectorAll("[data-copy-overlay]").forEach(button => button.onclick = async () => {
         try { await navigator.clipboard.writeText($(button.dataset.copyOverlay).value); }
@@ -1522,6 +1548,7 @@ token.addEventListener("change", () => {
     localStorage.removeItem("streamtail-admin-token");
     reconnectChat();
     loadConfig();
+    loadAccess();
     refresh();
 });
 $("chat-filter").addEventListener("input", filterChatMessages);
@@ -1529,9 +1556,9 @@ $("clear-chat").addEventListener("click", () => {
     $("messages").replaceChildren();
     filterChatMessages();
 });
-$("enable-access").onclick = async () => { const result = await accessRequest("/api/access/enable"); token.value = result.token; adminToken = result.admin_token || result.token; localStorage.setItem("streamtail-token", result.token); localStorage.setItem("streamtail-admin-token", adminToken); $("access-key").textContent = `Ключ оверлея: ${result.token}`; await loadAccess(); reconnectChat(); refresh(); };
-$("disable-access").onclick = async () => { await accessRequest("/api/access/disable"); token.value = ""; adminToken = ""; localStorage.removeItem("streamtail-token"); localStorage.removeItem("streamtail-admin-token"); $("access-key").textContent = ""; await loadAccess(); reconnectChat(); refresh(); };
-$("rotate-access").onclick = async () => { const result = await accessRequest("/api/access/rotate"); token.value = result.token; adminToken = result.admin_token || result.token; localStorage.setItem("streamtail-token", result.token); localStorage.setItem("streamtail-admin-token", adminToken); $("access-key").textContent = `Ключ оверлея: ${result.token}\nАдминский ключ сохранён в этом браузере`; reconnectChat(); refresh(); };
+$("enable-access").onclick = async () => { const result = await accessRequest("/api/access/enable"); token.value = result.token; adminToken = result.admin_token || result.token; overlayAccessToken = result.token; localStorage.setItem("streamtail-token", result.token); localStorage.setItem("streamtail-admin-token", adminToken); $("access-key").textContent = `Ключ оверлея: ${result.token}`; await loadAccess(); reconnectChat(); refresh(); };
+$("disable-access").onclick = async () => { await accessRequest("/api/access/disable"); token.value = ""; adminToken = ""; overlayAccessToken = ""; localStorage.removeItem("streamtail-token"); localStorage.removeItem("streamtail-admin-token"); $("access-key").textContent = ""; refreshOverlayLinks(); await loadAccess(); reconnectChat(); refresh(); };
+$("rotate-access").onclick = async () => { const result = await accessRequest("/api/access/rotate"); token.value = result.token; adminToken = result.admin_token || result.token; overlayAccessToken = result.token; localStorage.setItem("streamtail-token", result.token); localStorage.setItem("streamtail-admin-token", adminToken); $("access-key").textContent = `Ключ оверлея: ${result.token}\nАдминский ключ сохранён в этом браузере`; refreshOverlayLinks(); reconnectChat(); refresh(); };
 $("show-overlay-key").onclick = async () => {
     const output = $("dashboard-overlay-key");
     if (!output.hidden) {
@@ -1553,6 +1580,8 @@ $("rotate-overlay-key").onclick = async () => {
     if (!confirm("Сгенерировать новый ключ оверлея? Старые публичные ссылки перестанут работать.")) return;
     try {
         const result = await request("/api/access/overlay/rotate", { method: "POST" });
+        overlayAccessToken = result.overlay_token;
+        refreshOverlayLinks();
         const output = $("dashboard-overlay-key");
         output.textContent = result.overlay_token;
         output.hidden = false;
@@ -1567,4 +1596,9 @@ $("copy-overlay-key").onclick = async () => {
         notify("Ключ оверлея скопирован.");
     } catch (error) { notify(`Не удалось скопировать ключ: ${error.message}`, "error"); }
 };
-loadAccess(); refresh(); connectChat(); setInterval(() => { if (!document.hidden) refresh(); }, 15000);
+if (window.parent === window) {
+    loadAccess();
+    refresh();
+    connectChat();
+    setInterval(() => { if (!document.hidden) refresh(); }, 15000);
+}

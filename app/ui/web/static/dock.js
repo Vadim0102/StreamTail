@@ -1,17 +1,23 @@
 const $ = id => document.getElementById(id);
 const urlParams = new URLSearchParams(location.search);
-const storedToken = urlParams.get("token") || localStorage.getItem("streamtail-token") || "";
+let storedToken = urlParams.get("token")
+    || new URLSearchParams(location.hash.slice(1)).get("token")
+    || localStorage.getItem("streamtail-token")
+    || "";
+if (storedToken && (urlParams.has("token") || location.hash.includes("token="))) {
+    const cleanUrl = new URL(location.href);
+    cleanUrl.searchParams.delete("token");
+    cleanUrl.hash = "";
+    history.replaceState(null, "", cleanUrl);
+}
 const wsOverride = urlParams.get("ws");
 const backendUrl = wsOverride ? new URL(wsOverride) : new URL(location.href);
 if (backendUrl.protocol === "ws:") backendUrl.protocol = "http:";
 if (backendUrl.protocol === "wss:") backendUrl.protocol = "https:";
-const api = path => {
-    const url = new URL(path, backendUrl);
-    if (storedToken) url.searchParams.set("token", storedToken);
-    return url.toString();
-};
+const api = path => new URL(path, backendUrl).toString();
 let socket;
 let reconnectTimer = null;
+let dockStarted = false;
 function escapeHtml(value) { return String(value ?? "").replace(/[&<>'"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[c])); }
 function renderChatText(value) {
     const allowedDomains = [
@@ -97,7 +103,14 @@ function platformIcon(name, customColor = null) {
     return `<svg class="platform-icon" viewBox="0 0 24 24" aria-hidden="true" style="color:${color}"><path fill="currentColor" d="${path}"></path></svg>`;
 }
 async function request(path, options = {}) {
-    const response = await fetch(api(path), { ...options, headers: { "Content-Type": "application/json", ...(options.headers || {}) } });
+    const response = await fetch(api(path), {
+        ...options,
+        headers: {
+            "Content-Type": "application/json",
+            ...(storedToken ? { "X-API-Token": storedToken } : {}),
+            ...(options.headers || {})
+        }
+    });
     if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || `HTTP ${response.status}`);
     return response.json();
 }
@@ -139,8 +152,11 @@ function connect() {
         if (reconnectTimer) clearTimeout(reconnectTimer);
         reconnectTimer = null;
     };
-    socket.onclose = () => {
+    socket.onclose = event => {
         $("connection").textContent = "StreamTail недоступен — повторное подключение…";
+        if (event.code === 1008 && window.parent !== window) {
+            window.parent.postMessage({ action: "streamtail-auth-required" }, "*");
+        }
         if (!reconnectTimer) reconnectTimer = setTimeout(() => {
             reconnectTimer = null;
             connect();
@@ -222,8 +238,25 @@ function connect() {
     };
 }
 function send(text, platform) { if (socket?.readyState === WebSocket.OPEN && text.trim()) socket.send(JSON.stringify({ action: platform ? "send" : "send_global", ...(platform ? { platform, text } : { text }) })); }
-$("open-full").onclick = () => { const url = new URL("/", backendUrl); if (storedToken) url.searchParams.set("token", storedToken); const popup = window.open(url, "StreamTailFull", "popup=yes,width=1280,height=900,resizable=yes,scrollbars=yes"); if (!popup) window.open(url, "_blank"); };
+$("open-full").onclick = () => { const url = new URL("/", backendUrl); if (storedToken) url.hash = `token=${encodeURIComponent(storedToken)}`; const popup = window.open(url, "StreamTailFull", "popup=yes,width=1280,height=900,resizable=yes,scrollbars=yes"); if (!popup) window.open(url, "_blank"); };
+window.addEventListener("message", event => {
+    if (window.parent === window || event.source !== window.parent || event.origin !== "https://vadim0102.github.io") return;
+    if (event.data?.action !== "streamtail-auth" || typeof event.data.token !== "string") return;
+    storedToken = event.data.token.trim();
+    if (!dockStarted) startDock();
+    else {
+        connect();
+        refresh();
+    }
+});
+function startDock() {
+    if (dockStarted) return;
+    dockStarted = true;
+    refresh();
+    connect();
+    setInterval(refresh, 15000);
+}
 $("refresh").onclick = refresh;
 $("chat-form").onsubmit = event => { event.preventDefault(); send($("text").value, $("platform").value); $("text").value = ""; };
 $("global").onclick = () => { send($("text").value); $("text").value = ""; };
-refresh(); connect(); setInterval(refresh, 15000);
+if (window.parent === window) startDock();

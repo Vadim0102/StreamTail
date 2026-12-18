@@ -32,6 +32,16 @@ const AUTHOR_COLORS = {
 
 let ws = null;
 let reconnectTimer = null;
+let overlayToken = new URLSearchParams(window.location.search).get("token")
+    || new URLSearchParams(window.location.hash.slice(1)).get("token")
+    || "";
+
+if (overlayToken && (urlParams.has("token") || window.location.hash.includes("token="))) {
+    const cleanUrl = new URL(window.location.href);
+    cleanUrl.searchParams.delete("token");
+    cleanUrl.hash = "";
+    window.history.replaceState(null, "", cleanUrl);
+}
 
 function buildWebSocketUrl() {
     const wsOverride = urlParams.get("ws");
@@ -55,16 +65,10 @@ function connectWebSocket() {
         ws = null;
     }
 
-    let wsUrl = buildWebSocketUrl();
-    const token = urlParams.get("token");
-    if (token) {
-        // Токен передается первым сообщением, не попадая в URL и историю браузера.
-    }
-
-    ws = new WebSocket(wsUrl);
+    ws = new WebSocket(buildWebSocketUrl());
 
     ws.onopen = function() {
-        if (token) ws.send(JSON.stringify({ action: "auth", token: token }));
+        if (overlayToken) ws.send(JSON.stringify({ action: "auth", token: overlayToken }));
         if (reconnectTimer) {
             clearTimeout(reconnectTimer);
             reconnectTimer = null;
@@ -80,7 +84,10 @@ function connectWebSocket() {
         }
     };
 
-    ws.onclose = function() {
+    ws.onclose = function(event) {
+        if (event.code === 1008 && window.parent !== window) {
+            window.parent.postMessage({ action: "streamtail-auth-required" }, "*");
+        }
         scheduleReconnect();
     };
 
@@ -88,6 +95,13 @@ function connectWebSocket() {
         try { ws.close(); } catch(e) {}
     };
 }
+
+window.addEventListener("message", function(event) {
+    if (window.parent === window || event.source !== window.parent || event.origin !== "https://vadim0102.github.io") return;
+    if (event.data?.action !== "streamtail-auth" || typeof event.data.token !== "string") return;
+    overlayToken = event.data.token.trim();
+    connectWebSocket();
+});
 
 function scheduleReconnect() {
     if (!reconnectTimer) {

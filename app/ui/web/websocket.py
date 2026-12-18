@@ -1,3 +1,4 @@
+import asyncio
 import json
 import secrets
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
@@ -20,8 +21,9 @@ class ChatWebSocketManager:
     def __init__(self):
         self.active_connections: list[WebSocket] = []
 
-    async def connect(self, websocket: WebSocket):
-        await websocket.accept()
+    async def connect(self, websocket: WebSocket, already_accepted: bool = False):
+        if not already_accepted:
+            await websocket.accept()
         self.active_connections.append(websocket)
 
     def disconnect(self, websocket: WebSocket):
@@ -52,12 +54,47 @@ async def chat_websocket_endpoint(websocket: WebSocket):
         provided_token.encode("utf-8"), overlay_token.encode("utf-8")
     )
     if overlay_token or admin_token:
-        if provided_token and not is_admin and not is_overlay:
-            logger.warning("Web Chat WS: подключение отклонено — неверный токен.")
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-            return
+        if provided_token:
+            if not is_admin and not is_overlay:
+                logger.warning("Web Chat WS: подключение отклонено — неверный токен.")
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
+            await ws_manager.connect(websocket)
+        else:
+            await websocket.accept()
+            try:
+                auth_data = await asyncio.wait_for(websocket.receive_text(), timeout=10)
+                auth_payload = json.loads(auth_data)
+            except asyncio.TimeoutError:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
+            except WebSocketDisconnect:
+                return
+            except json.JSONDecodeError:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
 
-    await ws_manager.connect(websocket)
+            supplied = auth_payload.get("token") if isinstance(auth_payload, dict) and auth_payload.get("action") == "auth" else None
+            supplied = supplied if isinstance(supplied, str) else ""
+            is_admin = bool(admin_token) and bool(supplied) and secrets.compare_digest(
+                supplied.encode("utf-8"), admin_token.encode("utf-8")
+            )
+            is_overlay = bool(overlay_token) and bool(supplied) and secrets.compare_digest(
+                supplied.encode("utf-8"), overlay_token.encode("utf-8")
+            )
+            if not is_admin and not is_overlay:
+                logger.warning("Web Chat WS: подключение отклонено — неверный токен.")
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
+            await ws_manager.connect(websocket, already_accepted=True)
+            await websocket.send_text(json.dumps({
+                "action": "auth_result",
+                "success": True,
+                "role": "admin" if is_admin else "overlay",
+            }, ensure_ascii=False))
+    else:
+        await ws_manager.connect(websocket)
+
     try:
         while True:
             data = await websocket.receive_text()
