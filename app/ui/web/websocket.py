@@ -7,9 +7,13 @@ from app.utils.logger import logger
 router = APIRouter()
 
 
-def _configured_overlay_token() -> str:
+def _configured_access_tokens() -> tuple[str, str]:
     config = db.get_setting("app_config") or {}
-    return (config.get("app", {}) or {}).get("overlay_token", "").strip()
+    app_config = config.get("app", {}) or {}
+    return (
+        str(app_config.get("overlay_token") or "").strip(),
+        str(app_config.get("admin_token") or "").strip(),
+    )
 
 
 class ChatWebSocketManager:
@@ -39,12 +43,19 @@ ws_manager = ChatWebSocketManager()
 async def chat_websocket_endpoint(websocket: WebSocket):
     from app.ui.web.server import get_core_app
 
-    required_token = _configured_overlay_token()
-    provided_token = websocket.query_params.get("token", "")
-    if required_token and not secrets.compare_digest(provided_token.encode("utf-8"), required_token.encode("utf-8")):
-        logger.warning("Web Chat WS: подключение отклонено — неверный overlay_token.")
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-        return
+    overlay_token, admin_token = _configured_access_tokens()
+    provided_token = str(websocket.query_params.get("token") or "")
+    is_admin = bool(admin_token) and bool(provided_token) and secrets.compare_digest(
+        provided_token.encode("utf-8"), admin_token.encode("utf-8")
+    )
+    is_overlay = bool(overlay_token) and bool(provided_token) and secrets.compare_digest(
+        provided_token.encode("utf-8"), overlay_token.encode("utf-8")
+    )
+    if overlay_token or admin_token:
+        if provided_token and not is_admin and not is_overlay:
+            logger.warning("Web Chat WS: подключение отклонено — неверный токен.")
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
 
     await ws_manager.connect(websocket)
     try:
@@ -55,6 +66,28 @@ async def chat_websocket_endpoint(websocket: WebSocket):
                 if not isinstance(payload, dict):
                     continue
                 action = payload.get("action")
+                if action == "auth":
+                    supplied = str(payload.get("token") or "")
+                    is_admin = bool(admin_token) and bool(supplied) and secrets.compare_digest(
+                        supplied.encode("utf-8"), admin_token.encode("utf-8")
+                    )
+                    is_overlay = bool(overlay_token) and bool(supplied) and secrets.compare_digest(
+                        supplied.encode("utf-8"), overlay_token.encode("utf-8")
+                    )
+                    await websocket.send_text(json.dumps({
+                        "action": "auth_result",
+                        "success": is_admin or is_overlay,
+                        "role": "admin" if is_admin else "overlay" if is_overlay else "none",
+                    }, ensure_ascii=False))
+                    continue
+                if action not in {"auth"} and action not in {"send", "send_global", "delete", "timeout", "ban", "shadow_user", None}:
+                    continue
+                if action in {"send", "send_global", "delete", "timeout", "ban", "shadow_user"} and not is_admin:
+                    await websocket.send_text(json.dumps({
+                        "action": "permission_denied",
+                        "error": "Для этой операции нужен администраторский токен.",
+                    }, ensure_ascii=False))
+                    continue
                 platform = payload.get("platform")
                 if platform is not None and not isinstance(platform, str):
                     continue
@@ -66,6 +99,9 @@ async def chat_websocket_endpoint(websocket: WebSocket):
                         text = payload.get("text", "")
                         reply_to = payload.get("reply_to")
                         if text:
+                            text = str(text)
+                            if len(text) > 2000:
+                                text = text[:2000]
                             await core_app.chat_service.send_message(
                                 platform=platform.lower(),
                                 text=text,

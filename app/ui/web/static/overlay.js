@@ -58,12 +58,13 @@ function connectWebSocket() {
     let wsUrl = buildWebSocketUrl();
     const token = urlParams.get("token");
     if (token) {
-        wsUrl += (wsUrl.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(token);
+        // Токен передается первым сообщением, не попадая в URL и историю браузера.
     }
 
     ws = new WebSocket(wsUrl);
 
     ws.onopen = function() {
+        if (token) ws.send(JSON.stringify({ action: "auth", token: token }));
         if (reconnectTimer) {
             clearTimeout(reconnectTimer);
             reconnectTimer = null;

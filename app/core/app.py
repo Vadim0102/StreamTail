@@ -91,7 +91,7 @@ class StreamTailApp:
     def _log_dashboard_links(self) -> None:
         app_config = self.config.get("app", {}) or {}
         remote_url = str(
-            app_config.get("remote_overlay_url") or "https://pub.cmdev.pw/StreamTail/overlay.html"
+            app_config.get("remote_overlay_url") or "https://vadim0102.github.io/StreamTail/overlay.html"
         ).strip()
         if not remote_url.startswith(("http://", "https://")):
             remote_url = f"https://{remote_url}"
@@ -100,22 +100,21 @@ class StreamTailApp:
             remote = urlsplit(remote_url)
             if remote.scheme not in {"http", "https"} or not remote.netloc:
                 raise ValueError("ожидался полный http(s) URL")
-            dashboard_path = remote.path.rsplit("/", 1)[0] + "/dashboard.html"
+            page_directory = remote.path.rsplit("/", 1)[0] + "/"
+            overlay_path = page_directory + "overlay.html"
+            dashboard_path = page_directory + "dashboard.html"
             # Не переносим учетные данные URL и токен доступа в логи.
             public_host = remote.netloc.rsplit("@", 1)[-1]
-            dashboard_url = urlunsplit((
-                remote.scheme,
-                public_host,
-                dashboard_path,
-                urlencode({"ws": "ws://127.0.0.1:8000/api/chat/ws"}),
-                "",
-            ))
+            public_query = urlencode({"ws": "ws://127.0.0.1:8000/api/chat/ws"})
+            overlay_url = urlunsplit((remote.scheme, public_host, overlay_path, public_query, ""))
+            dashboard_url = urlunsplit((remote.scheme, public_host, dashboard_path, public_query, ""))
         except ValueError as exc:
             logger.warning(f"Не удалось сформировать ссылку на публичный дашборд: {exc}")
-            dashboard_url = "https://pub.cmdev.pw/StreamTail/dashboard.html"
+            overlay_url = "https://vadim0102.github.io/StreamTail/overlay.html"
+            dashboard_url = "https://vadim0102.github.io/StreamTail/dashboard.html"
 
         access_note = (
-            "|  Защищенная ссылка с токеном доступна в GUI: Настройки -> Чат.\n"
+            "|  Ключи доступа: веб-панель -> Настройки -> Доступ к веб-панели.\n"
             if str(app_config.get("overlay_token") or "").strip()
             else ""
         )
@@ -126,6 +125,7 @@ class StreamTailApp:
             "|                    D A S H B O A R D                                 |\n"
             "+----------------------------------------------------------------------+\n"
             "|  ЛОКАЛЬНАЯ ПАНЕЛЬ:  http://127.0.0.1:8000/                           |\n"
+            f"|  ПУБЛИЧНЫЙ OBS-ОВЕРЛЕЙ: {overlay_url}\n"
             f"|  ПУБЛИЧНЫЙ ДАШБОРД: {dashboard_url}\n"
             f"{access_note}"
             "+----------------------------------------------------------------------+"

@@ -1,3 +1,8 @@
+"""LEGACY: устаревающее окно настольного Tkinter-клиента.
+
+Модуль сохранён временно для совместимости и будет удалён в ближайшем релизе.
+"""
+
 import tkinter as tk
 from tkinter import ttk, messagebox
 import asyncio

@@ -406,7 +406,7 @@ class SettingsTab(ttk.Frame):
                 (config.get("chat_features", {}) or {}).get("foxviewer_gifs", True)
             )
         if hasattr(self, "remote_overlay_url_var"):
-            default_remote = "https://pub.cmdev.pw/StreamTail/overlay.html"
+            default_remote = "https://vadim0102.github.io/StreamTail/overlay.html"
             self.remote_overlay_url_var.set(str(app_cfg.get("remote_overlay_url") or default_remote))
         self._update_overlay_links()
 
@@ -1624,7 +1624,7 @@ class SettingsTab(ttk.Frame):
         """Возвращает нормализованный адрес удаленного оверлея."""
         raw = self.remote_overlay_url_var.get().strip() if hasattr(self, "remote_overlay_url_var") else ""
         if not raw:
-            raw = "https://pub.cmdev.pw/StreamTail/overlay.html"
+            raw = "https://vadim0102.github.io/StreamTail/overlay.html"
         if not raw.startswith("http://") and not raw.startswith("https://"):
             raw = "https://" + raw
         return raw
@@ -1709,7 +1709,7 @@ class SettingsTab(ttk.Frame):
 
     def _build_chat_settings(self, parent):
         app_cfg = self.app_core.config.get("app", {})
-        default_remote = "https://pub.cmdev.pw/StreamTail/overlay.html"
+        default_remote = "https://vadim0102.github.io/StreamTail/overlay.html"
 
         # ── Блок готовых ссылок оверлея для OBS ──
         overlay_frame = ttk.LabelFrame(parent, text=" 🎨 Веб-оверлей чата для OBS Studio ", padding=15)
@@ -2073,7 +2073,7 @@ class SettingsTab(ttk.Frame):
 
             if hasattr(self, "remote_overlay_url_var"):
                 raw_remote = self.remote_overlay_url_var.get().strip()
-                default_remote = "https://pub.cmdev.pw/StreamTail/overlay.html"
+                default_remote = "https://vadim0102.github.io/StreamTail/overlay.html"
                 new_config["app"]["remote_overlay_url"] = raw_remote if raw_remote else default_remote
             if hasattr(self, "overlay_hide_commands_var"):
                 new_config["overlay"] = {

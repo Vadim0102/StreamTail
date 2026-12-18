@@ -15,14 +15,17 @@ from app.utils.platform_preview import get_platform_preview_url
 
 
 def _verify_api_token(
+    request: Request,
     token: str | None = Query(None),
     authorization: str | None = Header(None),
     x_api_token: str | None = Header(None),
 ):
-    """Проверка overlay_token, если он задан в настройках приложения."""
+    """Проверяет доступ к API: admin-токен имеет полный доступ, overlay-токен — только чтение."""
     config = db.get_setting("app_config") or {}
-    required_token = (config.get("app", {}) or {}).get("overlay_token", "").strip()
-    if not required_token:
+    app_config = config.get("app", {}) or {}
+    admin_token = str(app_config.get("admin_token", "")).strip()
+    overlay_token = str(app_config.get("overlay_token", "")).strip()
+    if not admin_token and not overlay_token:
         return
 
     provided = None
@@ -34,11 +37,21 @@ def _verify_api_token(
         provided = authorization[7:].strip()
 
     # compare_digest — сравнение за константное время (защита от timing-атак)
-    if not provided or not secrets.compare_digest(provided.encode("utf-8"), required_token.encode("utf-8")):
+    if not provided:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Недействительный или отсутствующий API токен StreamTail."
         )
+    admin_ok = bool(admin_token) and secrets.compare_digest(provided.encode("utf-8"), admin_token.encode("utf-8"))
+    overlay_ok = bool(overlay_token) and secrets.compare_digest(provided.encode("utf-8"), overlay_token.encode("utf-8"))
+    if admin_ok:
+        return
+    if overlay_ok and request.method.upper() in {"GET", "HEAD", "OPTIONS"}:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Недостаточно прав для выполнения этой операции.",
+    )
 
 
 # Публичным остаётся ТОЛЬКО read-only статус «включена ли защита» (нужен панели,
@@ -53,12 +66,38 @@ def _stored_config() -> dict:
 @public_router.get("/api/access")
 async def access_status():
     config = _stored_config()
-    token = (config.get("app", {}) or {}).get("overlay_token", "").strip()
-    return {"enabled": bool(token)}
+    app_config = config.get("app", {}) or {}
+    overlay_token = str(app_config.get("overlay_token") or "").strip()
+    admin_token = str(app_config.get("admin_token") or "").strip()
+    return {"enabled": bool(overlay_token or admin_token)}
 
 
 # Подключаем зависимость авторизации ко всем остальным эндпоинтам
 router = APIRouter(dependencies=[Depends(_verify_api_token)])
+
+
+def _verify_admin_api_token(
+    token: str | None = Query(None),
+    authorization: str | None = Header(None),
+    x_api_token: str | None = Header(None),
+):
+    config = _stored_config()
+    app_config = config.get("app", {}) or {}
+    admin_token = str(app_config.get("admin_token") or "").strip()
+    overlay_token = str(app_config.get("overlay_token") or "").strip()
+    if not admin_token and not overlay_token:
+        return
+
+    provided = token or x_api_token
+    if not provided and authorization and authorization.lower().startswith("bearer "):
+        provided = authorization[7:].strip()
+    if not provided or not admin_token or not secrets.compare_digest(
+        provided.encode("utf-8"), admin_token.encode("utf-8")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Для управления ключами нужен администраторский токен.",
+        )
 
 
 def _set_overlay_token(token: str) -> None:
@@ -74,36 +113,75 @@ def _set_overlay_token(token: str) -> None:
         save_config(config)
 
 
-# Если защита выключена, _verify_api_token пропускает всех (первичное включение);
-# если включена — для enable/rotate/disable нужен действующий ключ.
+def _set_access_tokens(overlay_token: str, admin_token: str) -> None:
+    from app.ui.web.server import get_core_app
+    core_app = get_core_app()
+    if core_app:
+        app_config = core_app.config.setdefault("app", {})
+        app_config["overlay_token"] = overlay_token
+        app_config["admin_token"] = admin_token
+        profile_manager.save_current_profile_config(core_app.config)
+    else:
+        config = _stored_config()
+        app_config = config.setdefault("app", {})
+        app_config["overlay_token"] = overlay_token
+        app_config["admin_token"] = admin_token
+        save_config(config)
+
+
+# Если защита выключена, _verify_api_token пропускает первичное включение;
+# при включённой защите эти действия требуют администраторский ключ.
 @router.post("/api/access/enable")
 async def enable_access():
-    token = str((_stored_config().get("app", {}) or {}).get("overlay_token", "")).strip()
-    if not token:
-        token = secrets.token_urlsafe(32)
-        _set_overlay_token(token)
-    return {"enabled": True, "token": token}
+    app_config = _stored_config().get("app", {}) or {}
+    overlay_token = str(app_config.get("overlay_token") or "").strip()
+    admin_token = str(app_config.get("admin_token") or "").strip()
+    if not overlay_token:
+        overlay_token = secrets.token_urlsafe(32)
+    if not admin_token:
+        admin_token = secrets.token_urlsafe(32)
+    _set_access_tokens(overlay_token, admin_token)
+    return {"enabled": True, "token": overlay_token, "admin_token": admin_token}
 
 
 @router.post("/api/access/rotate")
 async def rotate_access():
+    overlay_token = secrets.token_urlsafe(32)
+    admin_token = secrets.token_urlsafe(32)
+    _set_access_tokens(overlay_token, admin_token)
+    return {"enabled": True, "token": overlay_token, "admin_token": admin_token}
+
+
+@router.get("/api/access/keys", dependencies=[Depends(_verify_admin_api_token)])
+async def access_keys():
+    app_config = _stored_config().get("app", {}) or {}
+    return {"overlay_token": str(app_config.get("overlay_token") or "").strip()}
+
+
+@router.post("/api/access/overlay/rotate", dependencies=[Depends(_verify_admin_api_token)])
+async def rotate_overlay_access():
     token = secrets.token_urlsafe(32)
     _set_overlay_token(token)
-    return {"enabled": True, "token": token}
+    return {"overlay_token": token}
 
 
 @router.post("/api/access/disable")
 async def disable_access():
-    _set_overlay_token("")
+    _set_access_tokens("", "")
     return {"enabled": False}
 
 
 _SECRET_MASK = "********"
 _SECRET_KEYS = {
-    "client_secret", "token", "telegram_bot_token", "discord_webhook_url", "password",
-    "cookie", "cookies", "session_token", "access_token", "refresh_token", "api_key", "authorization",
-    "secret",
+    "authorization",
 }
+
+
+def _is_secret_key(key: str) -> bool:
+    kl = str(key).lower()
+    if kl in _SECRET_KEYS:
+        return True
+    return any(part in kl for part in ("token", "secret", "password", "cookie", "api_key", "apikey", "authorization"))
 
 
 def _mask_config(obj):
@@ -113,7 +191,7 @@ def _mask_config(obj):
         out = {}
         for k, v in obj.items():
             kl = str(k).lower()
-            if kl in _SECRET_KEYS and isinstance(v, str) and v:
+            if _is_secret_key(k) and isinstance(v, str) and v:
                 out[k] = _SECRET_MASK
             elif kl == "proxy_url" and isinstance(v, str):
                 out[k] = redact_proxy_url(v)
@@ -132,7 +210,7 @@ def _restore_masked(new, old):
         return new
     for k, v in list(new.items()):
         kl = str(k).lower()
-        if kl in _SECRET_KEYS and v == _SECRET_MASK:
+        if _is_secret_key(k) and v == _SECRET_MASK:
             new[k] = old.get(k, "")
         elif kl == "proxy_url" and isinstance(v, str) and isinstance(old.get(k), str) and v == redact_proxy_url(old[k]):
             new[k] = old[k]
@@ -142,8 +220,24 @@ def _restore_masked(new, old):
             old_items = old.get(k) if isinstance(old, dict) else None
             if isinstance(old_items, list):
                 for index, item in enumerate(v):
-                    if index < len(old_items) and isinstance(item, dict):
-                        _restore_masked(item, old_items[index])
+                    if not isinstance(item, dict):
+                        continue
+                    old_item = None
+                    item_id = item.get("id")
+                    if item_id:
+                        old_item = next(
+                            (candidate for candidate in old_items
+                             if isinstance(candidate, dict) and candidate.get("id") == item_id),
+                            None,
+                        )
+                    elif "key" in item:
+                        old_item = next(
+                            (candidate for candidate in old_items
+                             if isinstance(candidate, dict) and candidate.get("key") == item["key"]),
+                            None,
+                        )
+                    if old_item is not None:
+                        _restore_masked(item, old_item)
     return new
 
 

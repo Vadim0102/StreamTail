@@ -16,7 +16,7 @@ WEB_PORT = 8000
 ALLOWED_ORIGINS = {
     f"http://127.0.0.1:{WEB_PORT}",
     f"http://localhost:{WEB_PORT}",
-    "https://pub.cmdev.pw",
+    "https://vadim0102.github.io",
 }
 ALLOWED_HOSTS = {
     f"127.0.0.1:{WEB_PORT}", f"localhost:{WEB_PORT}", "127.0.0.1", "localhost",
@@ -72,15 +72,55 @@ class StreamTailStaticFiles(StaticFiles):
         return response
 
 
+class SecurityHeadersMiddleware:
+    """Базовые заголовки защиты для HTML и API без изменения логики приложения."""
+
+    def __init__(self, asgi_app):
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            return await self.app(scope, receive, send)
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                headers = dict(message.get("headers", []))
+                headers[b"x-content-type-options"] = b"nosniff"
+                headers[b"referrer-policy"] = b"no-referrer"
+                headers[b"permissions-policy"] = b"camera=(), microphone=(), geolocation=()"
+                frameable = scope.get("path") in {"/", "/chat", "/dock"}
+                if frameable:
+                    headers.pop(b"x-frame-options", None)
+                else:
+                    headers[b"x-frame-options"] = b"DENY"
+                content_type = headers.get(b"content-type", b"")
+                if content_type.startswith(b"text/html"):
+                    frame_ancestors = (
+                        b"'self' https://vadim0102.github.io"
+                        if frameable else b"'none'"
+                    )
+                    headers[b"content-security-policy"] = (
+                        b"default-src 'self'; img-src 'self' https: data:; "
+                        b"media-src 'self' https:; style-src 'self' 'unsafe-inline'; "
+                        b"script-src 'self'; connect-src 'self' ws: wss:; "
+                        b"frame-ancestors " + frame_ancestors + b"; base-uri 'self'; form-action 'self'"
+                    )
+                message["headers"] = list(headers.items())
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
 app = FastAPI(title="StreamTail API")
 app.add_middleware(LocalOriginGuard)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["https://pub.cmdev.pw"],
+    allow_origins=[],
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
-    allow_private_network=True,
+    allow_private_network=False,
 )
+app.add_middleware(SecurityHeadersMiddleware)
 
 core_app_ref = None
 server_instance = None

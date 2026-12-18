@@ -1,6 +1,6 @@
 # StreamTail <img src="assets/icon.png" width="28" alt="">
 
-![Version](https://img.shields.io/badge/version-4.1.0-blue.svg) <!-- VERSION -->
+![Version](https://img.shields.io/badge/version-4.2.0-blue.svg) <!-- VERSION -->
 ![Python](https://img.shields.io/badge/python-3.10%2B-green.svg)
 ![License](https://img.shields.io/badge/license-Apache%202.0-lightgrey.svg)
 
@@ -74,7 +74,7 @@
 ## Варианты интерфейса
 
 - **Веб-панель** запускается по умолчанию и открывается в браузере.
-- **Desktop-приложение** запускается с параметром `--desktop`; в нём доступны системный трей и настольные уведомления.
+- **Desktop-приложение (LEGACY)** запускается с параметром `--desktop`; в нем доступны системный трей и настольные уведомления. Tkinter-клиент устарел и **скоро будет удалён**; для новых сценариев используйте веб-панель.
 
 Готовые сборки предназначены для запуска без установки Python. Если вы хотите запускать StreamTail из исходного кода, потребуется Python 3.10 или новее и установка зависимостей проекта.
 
@@ -121,7 +121,7 @@ python -m pip install -r requirements.txt
 python main.py
 ```
 
-Для запуска desktop-интерфейса используйте `python main.py --desktop`. Документация REST API доступна по адресу <http://127.0.0.1:8000/docs>; описание локального API и WebSocket: [REST](docs/api/streamtail.md), [WebSocket](docs/api/websocket.md).
+Для запуска desktop-интерфейса используйте `python main.py --desktop`. Для локальной ротации обоих ключей доступа сначала полностью закройте StreamTail, затем выполните `python main.py --reset-access-tokens` и сохраните выведенные ключи. Документация REST API доступна по адресу <http://127.0.0.1:8000/docs>; описание локального API и WebSocket: [REST](docs/api/streamtail.md), [WebSocket](docs/api/websocket.md).
 
 ### Проверки
 

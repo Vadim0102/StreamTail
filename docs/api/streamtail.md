@@ -7,27 +7,28 @@
 
 ## Авторизация
 
-Если в настройках задан `app.overlay_token`, все маршруты `/api/*`, кроме
-`GET /api/access`, требуют ключ. Передавайте его одним из способов:
+При включённой защите полный доступ к API требует `app.admin_token`.
+`app.overlay_token` разрешает только GET/HEAD-запросы и предназначен для
+чтения публичных данных. Передавайте ключ одним из способов:
 
 ```http
-Authorization: Bearer <overlay_token>
+Authorization: Bearer <admin_token>
 ```
 
 ```http
-X-API-Token: <overlay_token>
+X-API-Token: <admin_token>
 ```
 
-или `?token=<overlay_token>` (поддерживается для OBS и браузерных клиентов).
-Без настроенного ключа API доступен локально без авторизации. Не публикуйте
-ссылки с токеном.
+или `?token=<token>` для совместимости. Не публикуйте административные ключи.
 
 ## Основные маршруты
 
 | Метод и путь | Назначение |
 |---|---|
 | `GET /api/access` | Публично сообщает `{ "enabled": boolean }`. |
-| `POST /api/access/enable`, `/rotate`, `/disable` | Включить, заменить или отключить ключ. В ответе — `enabled` и (для enable/rotate) `token`. |
+| `GET /api/access/keys` | Вернуть ключ оверлея; только для администратора. |
+| `POST /api/access/overlay/rotate` | Перевыпустить только ключ оверлея, не меняя admin-токен; только для администратора. |
+| `POST /api/access/enable`, `/rotate`, `/disable` | Включить защиту, заменить оба ключа или отключить защиту; требуют admin-токен. |
 | `GET /api/status` | Статусы включённых платформ, объект `instance_id → status`. |
 | `GET /api/platforms` | Список подключений, включая `name`, `label`, `enabled`, `channel`, `broadcast_id` и `preview_url`. |
 | `POST /api/platforms/{platform}/enabled` | JSON `{ "enabled": true }`; переключить подключение. |

@@ -78,15 +78,38 @@ def _run_desktop() -> None:
                 loop.close()
 
 
+def _reset_access_tokens() -> None:
+    import secrets
+
+    from app.utils.config import load_config, save_config
+
+    config = load_config()
+    app_config = config.setdefault("app", {})
+    app_config["overlay_token"] = secrets.token_urlsafe(32)
+    app_config["admin_token"] = secrets.token_urlsafe(32)
+    save_config(config)
+    print("Ключ оверлея:", app_config["overlay_token"])
+    print("Администраторский ключ:", app_config["admin_token"])
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="StreamTail — управление трансляциями и чатами.")
-    parser.add_argument(
+    run_mode = parser.add_mutually_exclusive_group()
+    run_mode.add_argument(
         "--desktop",
         "-d",
         action="store_true",
-        help="Запустить настольный интерфейс Tkinter вместо веб-интерфейса.",
+        help="LEGACY: запустить устаревающий настольный интерфейс Tkinter (скоро удален).",
+    )
+    run_mode.add_argument(
+        "--reset-access-tokens",
+        action="store_true",
+        help="Перегенерировать ключи доступа и завершить работу.",
     )
     args = parser.parse_args()
+    if args.reset_access_tokens:
+        _reset_access_tokens()
+        return
     logger.info("Запуск StreamTail в desktop-режиме..." if args.desktop else "Запуск StreamTail в web-режиме...")
     _configure_event_loop_policy()
 

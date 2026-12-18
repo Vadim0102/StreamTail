@@ -132,10 +132,10 @@ function connect() {
     const socketUrl = new URL(wsOverride || "/api/chat/ws", location.href);
     if (socketUrl.protocol === "http:") socketUrl.protocol = "ws:";
     if (socketUrl.protocol === "https:") socketUrl.protocol = "wss:";
-    if (storedToken) socketUrl.searchParams.set("token", storedToken);
     socket = new WebSocket(socketUrl);
     socket.onopen = () => {
         $("connection").textContent = "подключено";
+        if (storedToken) socket.send(JSON.stringify({ action: "auth", token: storedToken }));
         if (reconnectTimer) clearTimeout(reconnectTimer);
         reconnectTimer = null;
     };
