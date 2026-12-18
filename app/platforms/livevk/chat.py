@@ -339,7 +339,7 @@ class LiveVKChatClient:
                         pass
                     msg = self._parse_chat_message(item, is_history=True)
                     if msg:
-                        bus.emit("chat.message_received", msg.to_dict())
+                        self._emit_chat_message(msg)
 
         from app.core.service_container import container
         bus = container.get("event_bus")
@@ -388,7 +388,7 @@ class LiveVKChatClient:
                                             pass
                                         msg = self._parse_chat_message(item, is_history=False)
                                         if msg:
-                                            bus.emit("chat.message_received", msg.to_dict())
+                                            self._emit_chat_message(msg)
                                 break
                         elif resp.status_code == 401:
                             self._warn_unauthorized_credentials()
@@ -799,10 +799,50 @@ class LiveVKChatClient:
         msg = self._parse_chat_message(pub_data, is_history=False)
         if msg:
             logger.info(f"VK Live Chat: Новое live-сообщение от {msg.author.name}: '{msg.text}'")
-            from app.core.service_container import container
-            bus = container.get("event_bus")
-            if bus:
-                bus.emit("chat.message_received", msg.to_dict())
+            self._emit_chat_message(msg)
+
+    def _emit_chat_message(self, msg: ChatMessage) -> None:
+        from app.core.service_container import container
+        bus = container.get("event_bus")
+        if not bus:
+            return
+        payload = msg.to_dict()
+        if msg.is_event:
+            payload["hide_from_overlay"] = True
+        bus.emit("chat.message_received", payload)
+
+    @staticmethod
+    def _event_type(pub_data: dict) -> str:
+        event_keys = ("event_type", "eventType", "event", "type", "kind", "action")
+        event_terms = ("donat", "paid", "subscription", "subscribe", "subscriber", "gift", "follow", "raid", "event", "tip", "cheer")
+        pending = [pub_data]
+        while pending:
+            current = pending.pop()
+            if isinstance(current, dict):
+                for key in event_keys:
+                    value = current.get(key)
+                    if isinstance(value, str):
+                        normalized = value.strip().casefold().replace("-", "_")
+                        if normalized in ("sub", "new_sub") or any(term in normalized for term in event_terms):
+                            return normalized
+                pending.extend(value for value in current.values() if isinstance(value, (dict, list)))
+            elif isinstance(current, list):
+                pending.extend(value for value in current if isinstance(value, (dict, list)))
+        return ""
+
+    @staticmethod
+    def _event_label(event_type: str) -> str:
+        if any(term in event_type for term in ("donat", "paid", "tip", "cheer")):
+            return "Донат"
+        if any(term in event_type for term in ("subscription", "subscribe", "subscriber", "sub")):
+            return "Подписка"
+        if "gift" in event_type:
+            return "Подарок"
+        if "follow" in event_type:
+            return "Новый подписчик"
+        if "raid" in event_type:
+            return "Рейд"
+        return "Событие"
 
     def _parse_chat_message(self, pub_data, is_history: bool = False) -> ChatMessage | None:
         try:
@@ -815,9 +855,11 @@ class LiveVKChatClient:
             if not isinstance(pub_data, dict):
                 return None
 
+            event_type = self._event_type(pub_data)
             if "data" in pub_data and isinstance(pub_data["data"], dict) and ("author" in pub_data["data"] or "id" in pub_data["data"]):
                 pub_data = pub_data["data"]
 
+            event_type = self._event_type(pub_data) or event_type
             author_data = pub_data.get("author") or pub_data.get("user") or pub_data.get("from") or {}
             if isinstance(author_data, dict):
                 author_id = str(author_data.get("id", ""))
@@ -951,6 +993,16 @@ class LiveVKChatClient:
                     text_blocks.append(data_blocks.strip())
 
             text = "".join(text_blocks).strip()
+            if event_type:
+                label = self._event_label(event_type)
+                amount = pub_data.get("amount") or pub_data.get("amountText") or pub_data.get("value")
+                if amount:
+                    label += f" ({amount})"
+                if text:
+                    text = f"{label}: {text}"
+                else:
+                    detail = pub_data.get("title") or pub_data.get("name")
+                    text = f"{label}: {detail}" if detail else label
             if not text:
                 return None
 
@@ -997,7 +1049,7 @@ class LiveVKChatClient:
                 badges=badges_list
             )
 
-            return ChatMessage(
+            msg = ChatMessage(
                 id=msg_id,
                 platform=self.plugin.instance_id,
                 author=author,
@@ -1005,6 +1057,10 @@ class LiveVKChatClient:
                 timestamp=timestamp,
                 is_history=is_history
             )
+            if event_type:
+                msg.is_event = True
+                msg.event_type = event_type
+            return msg
         except Exception as e:
             logger.error(f"VK Live Chat: ошибка разбора структуры сообщения: {e!r}")
             return None

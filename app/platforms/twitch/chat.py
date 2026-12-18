@@ -328,6 +328,13 @@ class TwitchIRCClient:
             except Exception:
                 pass
 
+        elif " USERNOTICE " in line:
+            msg = self._parse_usernotice(line, login)
+            if msg:
+                payload = msg.to_dict()
+                payload["hide_from_overlay"] = True
+                bus.emit("chat.message_received", payload)
+
         elif "PRIVMSG" in line:
             msg = self._parse_irc_message(line, login)
             if msg:
@@ -345,6 +352,95 @@ class TwitchIRCClient:
                     if len(self._processed_msg_ids) > self._max_processed_ids:
                         self._processed_msg_ids.popitem(last=False)
                 bus.emit("chat.message_received", msg.to_dict())
+
+    def _parse_usernotice(self, line: str, channel_login: str) -> ChatMessage | None:
+        try:
+            if not line.startswith("@"):
+                return None
+            tag_part, rest = line[1:].split(" ", 1)
+            tags = {}
+            for item in tag_part.split(";"):
+                if "=" in item:
+                    key, value = item.split("=", 1)
+                    tags[key] = value
+
+            event_type = tags.get("msg-id", "")
+            event_formats = {
+                "sub": "подписался на канал",
+                "resub": "продлил подписку",
+                "subgift": "подарил подписку",
+                "anonsubgift": "подарил подписку анонимно",
+                "submysterygift": "подарил подписки сообществу",
+                "raid": "провёл рейд",
+                "unraid": "завершил рейд",
+                "ritual": "выполнил ритуал",
+                "bitsbadgetier": "получил значок за биты",
+                "giftpaidupgrade": "получил подарочную подписку",
+                "anongiftpaidupgrade": "получил подарочную подписку",
+                "primepaidupgrade": "перешёл на платную подписку",
+                "announcement": "опубликовал объявление",
+                "communitypayforward": "передал подарочную подписку сообществу",
+                "standardpayforward": "передал подарочную подписку",
+            }
+            if not event_type:
+                return None
+
+            display_name = tags.get("display-name") or tags.get("login") or ""
+            if not display_name:
+                prefix = rest.split(" USERNOTICE ", 1)[0].lstrip(":")
+                display_name = prefix.split("!", 1)[0] if "!" in prefix else ""
+                if display_name == "tmi.twitch.tv":
+                    display_name = ""
+                display_name = display_name or "Анонимный пользователь"
+
+            description = event_formats.get(event_type, f"получил уведомление ({event_type})")
+            message = f"{display_name} {description}"
+            months = tags.get("msg-param-cumulative-months") or tags.get("msg-param-months")
+            if event_type == "resub" and months:
+                message += f" ({months} мес.)"
+            if event_type in ("subgift", "anonsubgift"):
+                recipient = tags.get("msg-param-recipient-display-name") or tags.get("msg-param-recipient-user-name")
+                if recipient:
+                    message += f" для {recipient}"
+            if event_type == "raid":
+                viewers = tags.get("msg-param-viewerCount")
+                if viewers:
+                    message += f" ({viewers} зрителей)"
+            if event_type == "bitsbadgetier":
+                bits = tags.get("msg-param-threshold")
+                if bits:
+                    message += f" ({bits} бит)"
+
+            body = rest.split(" USERNOTICE ", 1)[-1].split(" :", 1)
+            if len(body) == 2 and body[1].strip():
+                message += f": {_replace_twitch_emotes(body[1].strip(), tags.get('emotes', ''), self._extra_emotes)}"
+
+            sent_at = tags.get("tmi-sent-ts", "")
+            timestamp = int(sent_at) if sent_at.isdigit() else int(time.time() * 1000)
+            msg_id = tags.get("id") or f"twitch_event_{event_type}_{timestamp}"
+            raw_badges = tags.get("badges", "")
+            is_owner = "broadcaster" in raw_badges
+            is_mod = tags.get("mod") == "1" or is_owner
+            author = ChatAuthor(
+                id=tags.get("user-id", ""),
+                name=display_name,
+                is_mod=is_mod,
+                is_owner=is_owner,
+                badges=["owner"] if is_owner else (["moderator"] if is_mod else []),
+            )
+            msg = ChatMessage(
+                id=msg_id,
+                platform=self.plugin.instance_id,
+                author=author,
+                text=message,
+                timestamp=timestamp,
+            )
+            msg.is_event = True
+            msg.event_type = event_type
+            return msg
+        except (ValueError, TypeError) as e:
+            logger.debug(f"Twitch Chat: ошибка разбора USERNOTICE: {e!r}")
+            return None
 
     def _parse_irc_message(self, line: str, channel_login: str, is_history: bool = False) -> ChatMessage | None:
         try:

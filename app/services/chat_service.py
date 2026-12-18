@@ -22,6 +22,28 @@ CHAT_FEATURE_COMMANDS = {
 }
 
 
+def is_shadowed_identity(
+    platform: str,
+    user_id: str | None,
+    username: str | None,
+    shadowed_users: list[dict[str, Any]],
+) -> bool:
+    platform_type = str(platform or "").lower().split("__", 1)[0]
+    normalized_name = str(username or "").strip().lstrip("@").casefold()
+    normalized_id = str(user_id or "").strip()
+    for entry in shadowed_users:
+        if not isinstance(entry, dict) or str(entry.get("platform", "")).lower() != platform_type:
+            continue
+        entry_id = str(entry.get("user_id") or "").strip()
+        entry_name = str(entry.get("username") or "").strip().lstrip("@").casefold()
+        if normalized_id and entry_id:
+            if normalized_id == entry_id:
+                return True
+        elif normalized_name and entry_name and normalized_name == entry_name:
+            return True
+    return False
+
+
 class ChatService:
     def __init__(self, plugin_manager: PluginManager, event_bus: EventBus, config: dict[str, Any]) -> None:
         self.plugin_manager = plugin_manager
@@ -54,6 +76,94 @@ class ChatService:
         except Exception as e:
             logger.error(f"ChatService: не удалось инициализировать путь для raw лога чата: {e!r}")
             self._raw_chat_log_path = None
+
+    def is_shadowed_user(self, platform: str, user_id: str | None, username: str | None) -> bool:
+        overlay = self.config.get("overlay", {}) or {}
+        if not isinstance(overlay, dict):
+            return False
+        shadowed_users = overlay.get("shadowed_users", [])
+        if not isinstance(shadowed_users, list):
+            return False
+        return is_shadowed_identity(platform, user_id, username, shadowed_users)
+
+    def set_shadowed_user(
+        self,
+        platform: str,
+        user_id: str | None,
+        username: str | None,
+        shadowed: bool,
+    ) -> bool:
+        if not isinstance(platform, str) or not isinstance(shadowed, bool):
+            raise ValueError("Некорректные данные теневого пользователя.")
+        platform_type = platform.lower().split("__", 1)[0].strip()
+        if not re.fullmatch(r"[a-z0-9_-]{1,64}", platform_type):
+            raise ValueError("Некорректное имя платформы.")
+        if user_id is not None and not isinstance(user_id, str):
+            raise ValueError("ID пользователя должен быть строкой.")
+        if username is not None and not isinstance(username, str):
+            raise ValueError("Имя пользователя должно быть строкой.")
+        normalized_id = (user_id or "").strip()
+        normalized_name = (username or "").strip().lstrip("@")
+        if len(normalized_id) > 256 or len(normalized_name) > 128:
+            raise ValueError("ID или имя пользователя слишком длинное.")
+        if not normalized_id and not normalized_name:
+            raise ValueError("У пользователя должен быть ID или имя.")
+
+        overlay = self.config.get("overlay")
+        if not isinstance(overlay, dict):
+            overlay = {}
+            self.config["overlay"] = overlay
+        had_shadowed_users = "shadowed_users" in overlay
+        original_entries = overlay.get("shadowed_users")
+        entries = overlay.get("shadowed_users", [])
+        if not isinstance(entries, list):
+            entries = []
+
+        def matches(entry: Any) -> bool:
+            if not isinstance(entry, dict) or str(entry.get("platform", "")).lower() != platform_type:
+                return False
+            entry_id = str(entry.get("user_id") or "").strip()
+            entry_name = str(entry.get("username") or "").strip().lstrip("@")
+            if normalized_id and entry_id:
+                return normalized_id == entry_id
+            return bool(normalized_name and entry_name and normalized_name.casefold() == entry_name.casefold())
+
+        matching = [entry for entry in entries if matches(entry)]
+        if shadowed and matching:
+            current = matching[0]
+            if not normalized_name:
+                normalized_name = str(current.get("username") or "").strip().lstrip("@")
+            if (
+                str(current.get("user_id") or "").strip() == normalized_id
+                and str(current.get("username") or "").strip().lstrip("@").casefold() == normalized_name.casefold()
+            ):
+                return False
+            entries = [entry for entry in entries if not matches(entry)]
+        elif not shadowed and not matching:
+            return False
+        else:
+            entries = [entry for entry in entries if not matches(entry)]
+
+        if shadowed:
+            if len(entries) >= 5000:
+                raise ValueError("Список теневых пользователей достиг лимита в 5000 записей.")
+            entries.append({
+                "platform": platform_type,
+                "user_id": normalized_id,
+                "username": normalized_name,
+            })
+
+        overlay["shadowed_users"] = entries
+        from app.utils import profile_manager
+        try:
+            profile_manager.save_current_profile_config(self.config)
+        except Exception:
+            if had_shadowed_users:
+                overlay["shadowed_users"] = original_entries
+            else:
+                overlay.pop("shadowed_users", None)
+            raise
+        return True
 
     async def resolve_tenor_message(self, text: str) -> dict[str, Any] | None:
         features = self.config.get("chat_features", {}) or {}

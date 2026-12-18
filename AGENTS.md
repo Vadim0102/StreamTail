@@ -239,10 +239,10 @@ Python (`app/core/schemas.py`):
 
 ```python
 @dataclass ChatAuthor: id:str, name:str, avatar_url:str|None, is_mod:bool, is_sub:bool, is_owner:bool, badges:list[str]
-@dataclass ChatMessage: id:str, platform:str(instance_id), author:ChatAuthor, text:str, timestamp:int(мс), is_history:bool
+@dataclass ChatMessage: id:str, platform:str(instance_id), author:ChatAuthor, text:str, timestamp:int(мс), is_history:bool, is_event:bool=False, event_type:str|None=None
 ```
 
-`to_dict()` отдаёт `{id, platform, author:{...}, text, timestamp, is_history}`. `text` — **строка, в которой допустимы только теги `<img class="chat-emote" src=... alt=":имя:" title=...>`**; всё остальное — обычный текст (на клиенте экранируется).
+`to_dict()` отдаёт `{id, platform, author:{...}, text, timestamp, is_history}`; для системных событий дополнительно — `is_event: true` и `event_type`. `text` — **строка, в которой допустимы только теги `<img class="chat-emote" src=... alt=":имя:" title=...>`**; всё остальное — обычный текст (на клиенте экранируется).
 
 Принятые значения `author.badges`: `"owner"`, `"moderator"`, `"subscriber"`, (`"bot"` учитывается TTS для пропуска ботов). UI показывает значки только для этих имён.
 
@@ -280,7 +280,7 @@ REST `GET /api/status` отдаёт `{instance_id: статус}` **только
 
 | Форма | Когда |
 |---|---|
-| сообщение чата (поля §4.1 + обогащение) | новое живое сообщение (без истории/старых) |
+| сообщение чата (поля §4.1 + обогащение) | новое живое сообщение; у платформенных событий `hide_from_overlay: true` — панель показывает их, оверлей пропускает |
 | `{"action":"update_id","platform","old_id","new_id"}` | эхо получило реальный id |
 | `{"action":"delete","platform","msg_id"}` | сообщение удалено |
 | `{"action":"ban_user","platform","username"}` | пользователь забанен/таймаут (клиент помечает все его сообщения) |

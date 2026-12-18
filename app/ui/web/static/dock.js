@@ -153,6 +153,20 @@ function connect() {
             renderReactionUpdate(data);
             return;
         }
+        if (data.action === "shadow_user") {
+            if (!data.shadowed) return;
+            const platformType = String(data.platform || "").toLowerCase().split("__", 1)[0];
+            const userId = String(data.user_id || "");
+            const username = String(data.username || "").trim().replace(/^@/, "").toLocaleLowerCase();
+            document.querySelectorAll("#messages .message").forEach(message => {
+                const samePlatform = String(message.dataset.platform || "").split("__", 1)[0] === platformType;
+                const sameUser = userId && message.dataset.authorId
+                    ? message.dataset.authorId === userId
+                    : username && message.dataset.author === username;
+                if (samePlatform && sameUser) message.remove();
+            });
+            return;
+        }
         if (data.action === "update_id") {
             const message = $(messageElementId(String(data.platform || "").toLowerCase(), data.old_id));
             if (message) {
@@ -176,7 +190,7 @@ function connect() {
             });
             return;
         }
-        if (!data.id || data.is_history || data.action) return;
+        if (!data.id || data.is_history || data.shadowed || data.action) return;
         const platformId = String(data.platform || "").toLowerCase();
         const platformInfo = platforms.find(item => item.name.toLowerCase() === platformId);
         if (platformInfo && !platformInfo.enabled) return;
@@ -199,6 +213,7 @@ function connect() {
             ? `<span class="profile-role" title="Роль">${escapeHtml(profileRole)}</span>` : "";
         const line = document.createElement("div"); line.id = elementId; line.className = "message"; line.style.setProperty("--brand", style[0]);
         line.dataset.platform = platformId; line.dataset.author = String(data.author?.name || "").toLowerCase();
+        line.dataset.authorId = String(data.author?.id || "");
         line.innerHTML = `<span class="message-platform" title="${escapeHtml(platformInfo?.label || platformType)}">${platformIcon(platformType, style[0])}${target ? `<span>${escapeHtml(target)}</span>` : ""}</span><span class="message-copy"><b>${escapeHtml(data.author?.name || "Аноним")}</b>${badges}${roleBadge}: ${renderTenorText(data.text || "", data.tenor_media)}</span><span class="moderation"><button data-a="delete" data-p="${platform}" data-i="${id}" title="Удалить">×</button><button data-a="timeout" data-p="${platform}" data-i="${userId}" title="Таймаут">T</button><button data-a="ban" data-p="${platform}" data-i="${userId}" title="Бан">B</button></span>`;
         const userColor = /^#[0-9a-f]{6}$/i.test(data.user_color || "") ? data.user_color : style[0];
         line.querySelector(".message-copy b").style.color = userColor;

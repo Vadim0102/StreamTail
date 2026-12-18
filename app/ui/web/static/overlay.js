@@ -134,6 +134,20 @@ function handleOverlayMessage(data) {
         renderReactionUpdate(data);
         return;
     }
+    if (data.action === "shadow_user") {
+        if (!data.shadowed) return;
+        const platformType = String(data.platform || "").toLowerCase().split("__", 1)[0];
+        const userId = String(data.user_id || "");
+        const username = String(data.username || "").trim().replace(/^@/, "").toLocaleLowerCase();
+        container.querySelectorAll(".message-box").forEach(message => {
+            const samePlatform = String(message.dataset.platform || "").split("__", 1)[0] === platformType;
+            const sameUser = userId && message.dataset.authorId
+                ? message.dataset.authorId === userId
+                : username && message.dataset.author === username;
+            if (samePlatform && sameUser) removeElementGracefully(message);
+        });
+        return;
+    }
     if (data.action === "update_id") {
         const oldId = overlayMessageId(data.platform, data.old_id);
         const el = document.getElementById(oldId);
@@ -170,6 +184,9 @@ function handleOverlayMessage(data) {
     const authorClass = overlayAuthorClass(platformId, authorName);
 
     box.className = `message-box platform-${platformKey} ${authorClass}`;
+    box.dataset.platform = platformId;
+    box.dataset.authorId = String(msg.author?.id || "");
+    box.dataset.author = String(authorName || "").toLocaleLowerCase();
 
     const platformIconHtml = PLATFORM_ICONS[platformKey]
         || `<svg class="platform-icon" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm1 15h-2v-2h2zm0-4h-2V7h2z"/></svg>`;

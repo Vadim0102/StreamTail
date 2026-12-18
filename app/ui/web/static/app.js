@@ -18,6 +18,7 @@ if (queryToken) localStorage.setItem("streamtail-token", queryToken);
 const api = path => `${path}${path.includes("?") ? "&" : "?"}token=${encodeURIComponent(token.value.trim())}`;
 let socket, platforms = [], configData = {};
 let configLoaded = false;
+let loadedShadowedUsers = [];
 const streamDrafts = new Map();
 let audioDevices = ["По умолчанию"];
 let ttsVoices = [];
@@ -131,6 +132,75 @@ function renderReactionUpdate(data) {
         bar.append(item);
     }
     bar.hidden = reactionUpdates.size === 0;
+}
+function updateShadowedLine(line, shadowed) {
+    line.classList.toggle("shadowed", shadowed);
+    line.dataset.shadowed = String(shadowed);
+    const author = line.querySelector(".message-copy b");
+    let indicator = line.querySelector(".shadow-indicator");
+    if (shadowed && !indicator) {
+        indicator = document.createElement("span");
+        indicator.className = "shadow-indicator";
+        indicator.textContent = "ТЕНЬ";
+        indicator.title = "Сообщения автора скрыты в виджетах";
+        author?.insertAdjacentElement("afterend", indicator);
+    } else if (!shadowed) {
+        indicator?.remove();
+    }
+    const button = line.querySelector("[data-action='shadow']");
+    if (button) {
+        button.dataset.shadowed = String(shadowed);
+        button.title = shadowed ? "Показывать автора в виджетах" : "Скрыть автора в виджетах";
+        button.setAttribute("aria-label", button.title);
+        button.textContent = shadowed ? "◌" : "◉";
+    }
+}
+function updateShadowedMessages(data) {
+    const platformType = String(data.platform || "").toLowerCase().split("__", 1)[0];
+    const userId = String(data.user_id || "");
+    const username = String(data.username || "").trim().replace(/^@/, "").toLocaleLowerCase();
+    document.querySelectorAll("#messages .message").forEach(line => {
+        const samePlatform = String(line.dataset.platform || "").split("__", 1)[0] === platformType;
+        const sameUser = userId && line.dataset.authorId
+            ? line.dataset.authorId === userId
+            : username && line.dataset.author === username;
+        if (samePlatform && sameUser) updateShadowedLine(line, Boolean(data.shadowed));
+    });
+    filterChatMessages();
+}
+function rememberShadowRule(data) {
+    if (!configLoaded) return;
+    configData.overlay ||= {};
+    const rules = configData.overlay.shadowed_users ||= [];
+    if (!Array.isArray(rules)) return;
+    const platform = String(data.platform || "").toLowerCase().split("__", 1)[0];
+    const userId = String(data.user_id || "").trim();
+    const username = String(data.username || "").trim().replace(/^@/, "");
+    const normalizeName = value => String(value || "").trim().replace(/^@/, "").toLocaleLowerCase();
+    const matches = rule => {
+        if (!rule || String(rule.platform || "").toLowerCase() !== platform) return false;
+        const ruleId = String(rule.user_id || "").trim();
+        return userId && ruleId ? userId === ruleId : normalizeName(rule.username) === normalizeName(username);
+    };
+    const updatedRules = rules.filter(rule => !matches(rule));
+    if (data.shadowed) updatedRules.push({ platform, user_id: userId, username });
+    configData.overlay.shadowed_users = updatedRules;
+    if (!settingsDirty) $("config-editor").value = JSON.stringify(configData, null, 2);
+}
+function filterChatMessages() {
+    const box = $("messages");
+    if (!box || !$("chat-count")) return;
+    const query = $("chat-filter").value.trim().toLocaleLowerCase();
+    const messages = [...box.children];
+    let visible = 0;
+    for (const message of messages) {
+        const matches = !query || String(message.dataset.search || "").includes(query);
+        message.hidden = !matches;
+        if (matches) visible++;
+    }
+    $("chat-count").textContent = query
+        ? `${visible} из ${messages.length} сообщений`
+        : `${messages.length} сообщений`;
 }
 function showTab(name) {
     document.querySelectorAll(".tab-content").forEach(el => el.classList.toggle("active", el.id === name));
@@ -350,6 +420,16 @@ function connectChat() {
             });
             return;
         }
+        if (data.action === "shadow_user") {
+            rememberShadowRule(data);
+            updateShadowedMessages(data);
+            return;
+        }
+        if (data.action === "shadow_user_result") {
+            if (data.success) notify(data.shadowed ? "Автор скрыт в виджетах." : "Автор снова показывается в виджетах.");
+            else notify(data.error || "Не удалось изменить теневой режим.", "error");
+            return;
+        }
         if (!data.id || data.is_history || data.action) return;
         const platformName = String(data.platform || "").toLowerCase();
         const elementId = messageElementId(platformName, data.id);
@@ -362,8 +442,12 @@ function connectChat() {
         line.className = `message platform-${platformType}`;
         line.dataset.platform = platformName;
         line.dataset.author = String(data.author?.name || "Аноним").toLowerCase();
+        line.dataset.authorId = String(data.author?.id || "");
+        line.dataset.search = `${data.author?.name || ""} ${data.text || ""} ${channel} ${platformName}`.replace(/<[^>]*>/g, " ").toLocaleLowerCase();
         const platform = escapeHtml(platformName), userId = escapeHtml(data.author?.id || data.author?.name || "");
         const authorName = data.author?.name || "Аноним";
+        const shadowIndicator = data.shadowed
+            ? '<span class="shadow-indicator" title="Сообщения автора скрыты в виджетах">ТЕНЬ</span>' : "";
         let badges = Array.isArray(data.author?.badges) ? data.author.badges.map(badge => {
             const badgeName = typeof badge === "string" ? badge : badge?.name || badge?.title || "";
             const label = badgeName.toLowerCase();
@@ -376,7 +460,9 @@ function connectChat() {
         }
         const platformColor = platformInfo?.color || platformStyle[platformType]?.color || "#89b4fa";
         line.style.setProperty("--brand", platformColor);
-        line.innerHTML = `<div class="message-main"><span class="message-platform" title="${escapeHtml(platformInfo?.label || platformType)}">${platformIcon(platformType, "platform-icon", platformColor)}${channel ? `<span class="message-channel">${escapeHtml(channel)}</span>` : ""}</span><span class="message-copy"><b>${escapeHtml(authorName)}</b>${badges}<span class="message-text">${renderTenorText(data.text || "", data.tenor_media)}</span></span></div><span class="moderation"><button data-action="profile" data-platform="${platformType}" data-id="${userId}" title="Профиль пользователя">U</button><button data-action="delete" data-platform="${platform}" data-id="${escapeHtml(data.id)}" title="Удалить">×</button><button data-action="timeout" data-platform="${platform}" data-id="${userId}" title="Таймаут">T</button><button data-action="ban" data-platform="${platform}" data-id="${userId}" title="Бан">B</button></span>`;
+        line.dataset.shadowed = String(Boolean(data.shadowed));
+        line.classList.toggle("shadowed", Boolean(data.shadowed));
+        line.innerHTML = `<div class="message-main"><span class="message-platform" title="${escapeHtml(platformInfo?.label || platformType)}">${platformIcon(platformType, "platform-icon", platformColor)}${channel ? `<span class="message-channel">${escapeHtml(channel)}</span>` : ""}</span><span class="message-copy"><b>${escapeHtml(authorName)}</b>${badges}${shadowIndicator}<span class="message-text">${renderTenorText(data.text || "", data.tenor_media)}</span></span></div><span class="moderation"><button data-action="profile" data-platform="${platformType}" data-id="${userId}" title="Профиль пользователя">U</button><button data-action="delete" data-platform="${platform}" data-id="${escapeHtml(data.id)}" title="Удалить">×</button><button data-action="timeout" data-platform="${platform}" data-id="${userId}" title="Таймаут">T</button><button data-action="ban" data-platform="${platform}" data-id="${userId}" title="Бан">B</button><button data-action="shadow" data-platform="${platform}" data-id="${escapeHtml(data.author?.id || "")}" data-username="${escapeHtml(data.author?.name || "")}" data-shadowed="${Boolean(data.shadowed)}" aria-label="${data.shadowed ? "Показывать автора в виджетах" : "Скрыть автора в виджетах"}" title="${data.shadowed ? "Показывать автора в виджетах" : "Скрыть автора в виджетах"}" ${data.author?.id || data.author?.name ? "" : "disabled"}>${data.shadowed ? "◌" : "◉"}</button></span>`;
         if (/^#[0-9a-f]{6}$/i.test(data.user_color || "")) {
             line.querySelector(".message-copy b").style.color = data.user_color;
         }
@@ -384,6 +470,7 @@ function connectChat() {
         const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 90;
         box.appendChild(line);
         while (box.children.length > 500) box.firstChild.remove();
+        filterChatMessages();
         if (stick) box.scrollTop = box.scrollHeight;
         line.querySelectorAll("[data-action]").forEach(button => button.onclick = async () => {
             if (button.dataset.action === "profile") {
@@ -415,6 +502,17 @@ function connectChat() {
                 return;
             }
             if (button.dataset.action === "ban" && !confirm(`Забанить «${authorName}» на ${platformName}?`)) return;
+            if (button.dataset.action === "shadow") {
+                if (socket?.readyState !== WebSocket.OPEN) return notify("Нет подключения к чату.", "error");
+                socket.send(JSON.stringify({
+                    action: "shadow_user",
+                    platform: button.dataset.platform,
+                    user_id: button.dataset.id,
+                    username: button.dataset.username,
+                    shadowed: button.dataset.shadowed !== "true"
+                }));
+                return;
+            }
             socket.send(JSON.stringify({ action: button.dataset.action, platform: button.dataset.platform, ...(button.dataset.action === "delete" ? { msg_id: button.dataset.id } : { user_id: button.dataset.id, duration: 600 }) }));
         });
     };
@@ -438,6 +536,8 @@ async function loadConfig() {
         configData.credentials ||= [];
         configData.tts ||= {};
         configData.overlay ||= {};
+        configData.overlay.shadowed_users ||= [];
+        loadedShadowedUsers = JSON.parse(JSON.stringify(configData.overlay.shadowed_users));
         configData.chat_features ||= {};
         configData.chat_features.foxviewer_gifs ??= true;
         configData.donations = {
@@ -519,7 +619,19 @@ async function openPublicOverlay(event) {
 );
 async function saveConfig() {
     if (!configLoaded) return notify("Настройки ещё не загружены.");
-    try { const parsed = JSON.parse($("config-editor").value); await request("/api/config", { method: "PUT", body: JSON.stringify({ config: parsed, ui_preferences: uiPreferences }) }); configData = parsed; await refresh(); notify("Настройки сохранены"); } catch (error) { notify(`Ошибка настроек: ${error.message}`); }
+    try {
+        const parsed = JSON.parse($("config-editor").value);
+        const parsedShadowedUsers = parsed.overlay?.shadowed_users || [];
+        if (JSON.stringify(parsedShadowedUsers) === JSON.stringify(loadedShadowedUsers)) {
+            parsed.overlay ||= {};
+            parsed.overlay.shadowed_users = configData.overlay?.shadowed_users || [];
+        }
+        await request("/api/config", { method: "PUT", body: JSON.stringify({ config: parsed, ui_preferences: uiPreferences }) });
+        configData = parsed;
+        loadedShadowedUsers = JSON.parse(JSON.stringify(parsed.overlay?.shadowed_users || []));
+        await refresh();
+        notify("Настройки сохранены");
+    } catch (error) { notify(`Ошибка настроек: ${error.message}`); }
 }
 const configLabels = {
     enabled: "Платформа включена", client_id: "OAuth Client ID", client_secret: "OAuth Client Secret",
@@ -783,7 +895,8 @@ function renderTtsSettings() {
     $("tts-settings").insertAdjacentHTML("beforeend", '<button type="button" class="secondary" data-copy-command-settings="tts-to-overlay">Скопировать фильтр команд в оверлей</button>');
 }
 function renderOverlaySettings() {
-    renderConfigSection("overlay-message-settings", "Отображение сообщений в оверлее", "overlay", configData.overlay);
+    renderConfigSection("overlay-message-settings", "Отображение сообщений в оверлее", "overlay", configData.overlay, { omit: ["shadowed_users"] });
+    $("overlay-message-settings").insertAdjacentHTML("beforeend", '<p class="muted">Нажмите ◉ рядом с сообщением в мультичате, чтобы скрыть автора в OBS-оверлее и Dock. Сообщения останутся видны в StreamTail.</p>');
     $("overlay-message-settings").insertAdjacentHTML("beforeend", '<button type="button" class="secondary" data-copy-command-settings="overlay-to-tts">Скопировать фильтр команд в TTS</button>');
 }
 function renderCredentialsSettings() {
@@ -1357,6 +1470,11 @@ $("delete-profile").onclick = async () => {
     catch (error) { notify(error.message); }
 };
 token.addEventListener("change", () => { localStorage.setItem("streamtail-token", token.value.trim()); reconnectChat(); refresh(); });
+$("chat-filter").addEventListener("input", filterChatMessages);
+$("clear-chat").addEventListener("click", () => {
+    $("messages").replaceChildren();
+    filterChatMessages();
+});
 $("enable-access").onclick = async () => { const result = await accessRequest("/api/access/enable"); token.value = result.token; localStorage.setItem("streamtail-token", result.token); $("access-key").textContent = `Ваш ключ: ${result.token}`; await loadAccess(); reconnectChat(); refresh(); };
 $("disable-access").onclick = async () => { await accessRequest("/api/access/disable"); token.value = ""; localStorage.removeItem("streamtail-token"); $("access-key").textContent = ""; await loadAccess(); reconnectChat(); refresh(); };
 $("rotate-access").onclick = async () => { const result = await accessRequest("/api/access/rotate"); token.value = result.token; localStorage.setItem("streamtail-token", result.token); $("access-key").textContent = `Новый ключ: ${result.token}`; reconnectChat(); refresh(); };

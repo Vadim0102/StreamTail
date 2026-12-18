@@ -11,7 +11,7 @@ typer>=0.12.3
 pystray>=0.19.3
 Pillow>=10.2.0
 websockets>=11.0.3
-git+https://github.com/Vadim0102/pytchat.git@9a2b50e9c77aab567247e93ba4a50f752be90fff
+git+https://github.com/Vadim0102/pytchat.git@1c8e41116863eb977a5fe4d5c5af0971e137c8c3
 edge-tts>=6.1.0
 gTTS>=2.5.4
 sounddevice>=0.4.6

@@ -125,6 +125,16 @@ def _parse_raw_action(action: dict) -> dict | None:
     }
 
 
+YOUTUBE_EVENT_TYPES = {
+    "superChatEvent": "Суперчат",
+    "superStickerEvent": "Суперстикер",
+    "newSponsorEvent": "Новое спонсорство",
+    "memberMilestoneChatEvent": "Сообщение участника",
+    "membershipGiftingEvent": "Подарок участника",
+    "giftMembershipReceivedEvent": "Получена подарочная подписка",
+}
+
+
 def _extract_youtube_message_text(c, emotes_cache: dict = None) -> str:
     message_text = ""
 
@@ -334,12 +344,31 @@ class YouTubeChatClient:
                 timestamp = int(time.time() * 1000)
 
             msg_text = snippet.get("textMessageDetails", {}).get("messageText", "") if "textMessageDetails" in snippet else snippet.get("displayMessage", "")
+            event_type = snippet.get("type", "")
+            if event_type in YOUTUBE_EVENT_TYPES:
+                detail_keys = {
+                    "superChatEvent": "superChatDetails",
+                    "superStickerEvent": "superStickerDetails",
+                    "newSponsorEvent": "newSponsorDetails",
+                    "memberMilestoneChatEvent": "memberMilestoneChatDetails",
+                    "membershipGiftingEvent": "membershipGiftingDetails",
+                    "giftMembershipReceivedEvent": "giftMembershipReceivedDetails",
+                }
+                details = snippet.get(detail_keys[event_type], {}) or {}
+                amount = details.get("amountDisplayString") or details.get("memberLevelName") or ""
+                comment = details.get("userComment") or msg_text or ""
+                event_parts = [YOUTUBE_EVENT_TYPES[event_type]]
+                if amount:
+                    event_parts.append(str(amount))
+                if comment and comment not in event_parts:
+                    event_parts.append(str(comment))
+                msg_text = ": ".join((event_parts[0], " — ".join(event_parts[1:]))) if len(event_parts) > 1 else event_parts[0]
             msg_id = item.get("id", "")
 
             if self._youtube_emotes_cache and msg_text:
                 msg_text = replace_emote_substrings(msg_text, self._youtube_emotes_cache)
 
-            return ChatMessage(
+            msg = ChatMessage(
                 id=msg_id,
                 platform=self.plugin.instance_id,
                 author=author,
@@ -347,6 +376,10 @@ class YouTubeChatClient:
                 timestamp=timestamp,
                 is_history=is_history
             )
+            if event_type in YOUTUBE_EVENT_TYPES:
+                msg.is_event = True
+                msg.event_type = event_type
+            return msg
         except Exception as e:
             logger.error(f"YouTube Chat: ошибка парсинга сообщения из истории: {e!r}")
             return None
@@ -416,9 +449,14 @@ class YouTubeChatClient:
             if not isinstance(event, dict) or event.get("type") != "textMessage":
                 return None
 
+            renderer = self._find_raw_message_renderer(action)
+            renderer_type = self._find_raw_event_type(action)
+            if renderer_type:
+                event["message"] = self._format_raw_event(renderer, event, renderer_type)
+                event["messageEx"] = [event["message"]]
+
             author_data = event.get("author") or {}
             author_id = str(author_data.get("channelId") or "")
-            renderer = self._find_raw_message_renderer(action)
             badges = renderer.get("authorBadges", []) if renderer else []
             badge_names = []
             for badge in badges:
@@ -458,6 +496,9 @@ class YouTubeChatClient:
             parsed = self._parse_message(message, is_history=is_history)
             if parsed:
                 parsed.author.badges = roles
+                if renderer_type:
+                    parsed.is_event = True
+                    parsed.event_type = renderer_type
             return parsed
         except Exception as e:
             logger.error(f"YouTube Chat: ошибка разбора raw pytchat action: {e!r}")
@@ -488,6 +529,65 @@ class YouTubeChatClient:
             elif isinstance(value, list):
                 pending.extend(value)
         return None
+
+    @staticmethod
+    def _find_raw_event_type(action: dict) -> str:
+        renderer_keys = (
+            "liveChatPaidMessageRenderer",
+            "liveChatPaidStickerRenderer",
+            "liveChatMembershipItemRenderer",
+            "liveChatDonationAnnouncementRenderer",
+            "liveChatSponsorshipsGiftPurchaseAnnouncementRenderer",
+            "liveChatSponsorshipsGiftRedemptionAnnouncementRenderer",
+        )
+        pending = [action]
+        while pending:
+            value = pending.pop()
+            if isinstance(value, dict):
+                for key in renderer_keys:
+                    if isinstance(value.get(key), dict):
+                        return key
+                pending.extend(value.values())
+            elif isinstance(value, list):
+                pending.extend(value)
+        return ""
+
+    @staticmethod
+    def _renderer_text(value) -> str:
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, dict):
+            if value.get("simpleText"):
+                return str(value["simpleText"]).strip()
+            if value.get("text"):
+                return str(value["text"]).strip()
+            runs = value.get("runs") or []
+            return "".join(str(run.get("text", "")) for run in runs if isinstance(run, dict)).strip()
+        return ""
+
+    @classmethod
+    def _format_raw_event(cls, renderer: dict | None, event: dict, event_type: str) -> str:
+        event_names = {
+            "liveChatPaidMessageRenderer": "Суперчат",
+            "liveChatPaidStickerRenderer": "Суперстикер",
+            "liveChatMembershipItemRenderer": "Участник канала",
+            "liveChatDonationAnnouncementRenderer": "Донат",
+            "liveChatSponsorshipsGiftPurchaseAnnouncementRenderer": "Подарок участника",
+            "liveChatSponsorshipsGiftRedemptionAnnouncementRenderer": "Получена подарочная подписка",
+        }
+        renderer = renderer or {}
+        label = event_names.get(event_type, "Событие YouTube")
+        amount = cls._renderer_text(renderer.get("purchaseAmountText"))
+        detail = cls._renderer_text(renderer.get("headerSubtext")) or cls._renderer_text(renderer.get("headerPrimaryText"))
+        message = cls._renderer_text(renderer.get("message")) or str(event.get("message") or "").strip()
+        parts = [label]
+        if amount:
+            parts.append(amount)
+        if detail and detail.casefold() not in label.casefold():
+            parts.append(detail)
+        if message and message not in parts:
+            parts.append(message)
+        return ": ".join((parts[0], " — ".join(parts[1:]))) if len(parts) > 1 else parts[0]
 
     def _emit_reaction_update(self, component: dict) -> None:
         updates = component.get("updates") or []
@@ -552,16 +652,18 @@ class YouTubeChatClient:
         time_window = msg.timestamp // 10000  # 10 секунд
         content_key = f"{author_key}_{clean_text}_{time_window}"
 
-        if content_key in self._processed_content_keys:
+        is_event = bool(getattr(msg, "is_event", False))
+        if not is_event and content_key in self._processed_content_keys:
             return
 
         self._processed_msg_ids[msg.id] = True
         if len(self._processed_msg_ids) > self._max_processed_ids:
             self._processed_msg_ids.popitem(last=False)
 
-        self._processed_content_keys[content_key] = True
-        if len(self._processed_content_keys) > self._max_processed_ids:
-            self._processed_content_keys.popitem(last=False)
+        if not is_event:
+            self._processed_content_keys[content_key] = True
+            if len(self._processed_content_keys) > self._max_processed_ids:
+                self._processed_content_keys.popitem(last=False)
 
         self.plugin._chat_history_cache[msg.id] = {
             "author_id": msg.author.id,
@@ -575,7 +677,12 @@ class YouTubeChatClient:
         from app.core.service_container import container
         bus = container.get("event_bus")
         if bus:
-            bus.emit("chat.message_received", msg.to_dict())
+            payload = msg.to_dict()
+            if is_event:
+                payload.update({
+                    "hide_from_overlay": True,
+                })
+            bus.emit("chat.message_received", payload)
 
     def _chat_thread_loop(self, stop_event: threading.Event):
         last_logged_bid = None

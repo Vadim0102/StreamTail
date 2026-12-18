@@ -24,13 +24,15 @@ class ChatMessage:
     text: str
     timestamp: int           # UNIX-время в миллисекундах
     is_history: bool = False # Флаг старого исторического сообщения при старте
+    is_event: bool = False
+    event_type: Optional[str] = None
 
     def __post_init__(self):
         if self.text:
             self.text = clean_redirect_links(self.text)
 
     def to_dict(self) -> dict:
-        return {
+        result = {
             "id": self.id,
             "platform": self.platform,
             "author": self.author.to_dict(),
@@ -38,3 +40,7 @@ class ChatMessage:
             "timestamp": self.timestamp,
             "is_history": self.is_history
         }
+        if self.is_event:
+            result["is_event"] = True
+            result["event_type"] = self.event_type
+        return result

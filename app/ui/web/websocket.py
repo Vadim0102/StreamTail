@@ -91,6 +91,45 @@ async def chat_websocket_endpoint(websocket: WebSocket):
                     elif action == "ban" and platform:
                         user_id = payload.get("user_id")
                         await core_app.chat_service.ban_user(platform, user_id)
+                    elif action == "shadow_user" and platform:
+                        try:
+                            shadowed = payload.get("shadowed")
+                            if not isinstance(shadowed, bool):
+                                raise ValueError("Не задано состояние теневого режима.")
+                            user_id = payload.get("user_id", "")
+                            username = payload.get("username", "")
+                            core_app.chat_service.set_shadowed_user(
+                                platform,
+                                user_id,
+                                username,
+                                shadowed,
+                            )
+                            platform_type = platform.lower().split("__", 1)[0]
+                            await ws_manager.broadcast(json.dumps({
+                                "action": "shadow_user",
+                                "platform": platform_type,
+                                "user_id": str(user_id or "").strip(),
+                                "username": str(username or "").strip(),
+                                "shadowed": shadowed,
+                            }, ensure_ascii=False))
+                            await websocket.send_text(json.dumps({
+                                "action": "shadow_user_result",
+                                "success": True,
+                                "shadowed": shadowed,
+                            }, ensure_ascii=False))
+                        except (TypeError, ValueError) as e:
+                            await websocket.send_text(json.dumps({
+                                "action": "shadow_user_result",
+                                "success": False,
+                                "error": str(e),
+                            }, ensure_ascii=False))
+                        except Exception as e:
+                            logger.error(f"Web Chat WS: не удалось сохранить теневого пользователя: {e!r}")
+                            await websocket.send_text(json.dumps({
+                                "action": "shadow_user_result",
+                                "success": False,
+                                "error": "Не удалось сохранить настройку теневого пользователя.",
+                            }, ensure_ascii=False))
             except Exception as e:
                 logger.debug(f"Web Chat WS: ошибка обработки входящей команды: {e!r}")
     except WebSocketDisconnect:

@@ -223,10 +223,16 @@ class StreamTailApp:
             **data,
             "channel": str(channel or "").strip(),
             "channel_label": str(platform_config.get("display_name") or "").strip(),
-            "hide_from_overlay": bool(
+            "shadowed": self.chat_service.is_shadowed_user(
+                platform,
+                str((data.get("author") or {}).get("id") or ""),
+                str((data.get("author") or {}).get("name") or ""),
+            ),
+            "hide_from_overlay": bool(data.get("hide_from_overlay")) or bool(
                 overlay_config.get("hide_commands", False) and is_command and not is_tenor_command
             ),
         }
+        payload["hide_from_overlay"] = payload["hide_from_overlay"] or payload["shadowed"]
         if tenor_media:
             payload["tenor_media"] = tenor_media
         author = dict(payload.get("author") or {})
